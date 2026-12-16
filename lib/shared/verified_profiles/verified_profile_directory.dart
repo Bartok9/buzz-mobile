@@ -328,14 +328,16 @@ class VerifiedProfilesNotifier extends Notifier<Map<String, VerifiedProfile>> {
     _discoveryInFlight = true;
     final done = _discoveryDone = Completer<void>();
     try {
-      final base = Uri.parse(ref.read(relayConfigProvider).baseUrl);
+      // The relay the document is fetched from, taken before the await: a
+      // community switch while it is out must not file the old relay's
+      // document under the new one.
+      final baseUrl = ref.read(relayConfigProvider).baseUrl;
+      final base = Uri.parse(baseUrl);
       final epoch = _factEpoch;
       final discovery = await ref.read(verifiedProfileDiscoveryFetchProvider)();
       if (generation != _generation) return;
       ref.read(gifCapabilityProvider(base)).update(discovery.document);
-      ref
-          .read(relayDocumentProvider.notifier)
-          .update(ref.read(relayConfigProvider).baseUrl, discovery.document);
+      ref.read(relayDocumentProvider.notifier).update(baseUrl, discovery.document);
       final result = parseVerifiedProfileDiscovery(discovery.document);
       _discoveryFresh = true;
       // A redirect elsewhere, or a transport that hides the final URL, still
