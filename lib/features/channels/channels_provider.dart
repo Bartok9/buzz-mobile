@@ -364,6 +364,7 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
       _clearLiveSubscriptions();
       _latestObservedByChannel.clear();
       _observedUnreadEventsByChannel.clear();
+      _groups.observedNamesGroup = false;
       _observedUnreadRevisions.touchAll();
       _unreadCaughtUpByChannel.clear();
       _completeWindows.clear();
@@ -982,6 +983,7 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
     _fullUnreadWindows.remove(channelId);
     if (_observedUnreadEventsByChannel.remove(channelId) != null) {
       _observedUnreadRevisions.touch(channelId);
+      _groups.observedNamesGroup &= _observedUnreadEventsByChannel.isNotEmpty;
     }
     state = state.whenData((channels) => List<Channel>.of(channels));
   }
