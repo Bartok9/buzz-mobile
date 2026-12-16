@@ -132,6 +132,10 @@ class VerifiedProfilesNotifier extends Notifier<Map<String, VerifiedProfile>> {
   bool _connected = false;
   bool _discoveryInFlight = false;
 
+  /// The NIP-11 document arrived on this connection, whether or not its
+  /// profile discovery parsed: [requestRelayDocument] has what it asked for.
+  bool _documentRead = false;
+
   /// Something other than a tracked profile needs the NIP-11 document, so it
   /// is read on each connection even when no one is tracked.
   bool _documentWanted = false;
@@ -167,6 +171,7 @@ class VerifiedProfilesNotifier extends Notifier<Map<String, VerifiedProfile>> {
     _discoveryOrigin = null;
     _authorityConfirmedAt = null;
     _discoveryInFlight = false;
+    _documentRead = false;
     ref.onDispose(() {
       _generation++;
       _stopBatches();
@@ -311,7 +316,7 @@ class VerifiedProfilesNotifier extends Notifier<Map<String, VerifiedProfile>> {
   /// profile discovery makes, so it costs no request of its own.
   void requestRelayDocument() {
     _documentWanted = true;
-    if (!_connected || _discoveryInFlight || _discoveryFresh) return;
+    if (!_connected || _discoveryInFlight || _documentRead) return;
     final generation = _generation;
     scheduleMicrotask(() {
       if (generation == _generation) unawaited(_refreshDiscovery(generation));
@@ -359,6 +364,7 @@ class VerifiedProfilesNotifier extends Notifier<Map<String, VerifiedProfile>> {
       if (generation != _generation) return;
       ref.read(gifCapabilityProvider(base)).update(discovery.document);
       ref.read(relayDocumentProvider.notifier).update(baseUrl, discovery.document);
+      _documentRead = true;
       final result = parseVerifiedProfileDiscovery(discovery.document);
       _discoveryFresh = true;
       // A redirect elsewhere, or a transport that hides the final URL, still
