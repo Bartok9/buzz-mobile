@@ -628,7 +628,6 @@ bool messageActionShowsUnread(
           message.tags,
           readerPubkey,
           groups: ref.read(myMentionableGroupsProvider),
-          createdAt: message.createdAt,
         ),
       );
   return isMessageUnread(
@@ -711,7 +710,6 @@ class _MarkReadUnreadTile extends ConsumerWidget {
                     message.tags,
                     readerPubkey,
                     groups: ref.read(myMentionableGroupsProvider),
-                    createdAt: message.createdAt,
                   ),
                 ),
           );
