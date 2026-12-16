@@ -663,8 +663,8 @@ class ComposeBar extends HookConsumerWidget {
       // runs: a group turned off meanwhile is dropped, with its invites,
       // before anyone is added.
       final read = ProviderScope.containerOf(context, listen: false).read;
-      Future<void> addMentionedNonMembers() {
-        outgoing.dropVanishedGroups(read);
+      Future<void> addMentionedNonMembers() async {
+        await outgoing.dropVanishedGroups(read);
         return outgoing.addNonMembers(
           channelActions,
           scan: scan,
@@ -689,6 +689,7 @@ class ComposeBar extends HookConsumerWidget {
             focusNode: focusNode,
             clearComposer: clearComposer,
             addMentionedNonMembers: addMentionedNonMembers,
+            read: read,
             payload: _ComposeDraftPayload.fromDraft(
               text: text,
               attachments: const [],
@@ -774,6 +775,7 @@ class ComposeBar extends HookConsumerWidget {
             }
             _reportSentGifs(queuedAttachments);
           } catch (error) {
+            forgetRefusedGroups(read, error, outgoing.groupIds);
             if (cancellation.isCancelled) return;
             if (context.mounted && attachments.current) {
               uploadError.value = _formatUploadError(error);
