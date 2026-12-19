@@ -17,6 +17,7 @@ import 'dm_resurface.dart';
 import '../../shared/activity/feed_item.dart';
 import 'inbox_item.dart';
 
+part 'activity_feed_merge.dart';
 part 'activity_reader_mentions.dart';
 
 typedef DmResurfaceAction = Future<String> Function(List<String> pubkeys);
@@ -62,6 +63,11 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
   /// ([_keepFailed]): the raw relay cursor of its last page that loaded, or
   /// null when even its first page failed.
   final _failedCategories = Expando<Map<String, _Cursor?>>();
+
+  /// For each feed this notifier read, which of its mention rows each of the
+  /// mention category's two sources gave: the `#p` read and the relay's
+  /// mentions filter ([_readerSource]). Each owns its own window.
+  final _mentionSources = Expando<({Set<String> direct, Set<String> reader})>();
 
   void Function()? _unsubscribeAddressed;
   void Function()? _unsubscribeReaderMentions;
@@ -647,22 +653,22 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
       ),
       'needs_action',
     );
-    add(
-      events.where(
-        (event) =>
-            mentionKinds.contains(event.kind) &&
+    final directMentions = [
+      for (final event in events)
+        if (mentionKinds.contains(event.kind) &&
             isAddressedToMe(event) &&
-            isFromOther(event),
-      ),
-      'mention',
-    );
-    add(
-      [
+            isFromOther(event))
+          event,
+    ];
+    add(directMentions, 'mention');
+    final readerMentions = [
+      for (final event in [
         ...readerRead.events,
         ..._liveReaderMentions.values.where((event) => !dropped(event)),
-      ].where(isFromOther),
-      'mention',
-    );
+      ])
+        if (isFromOther(event)) event,
+    ];
+    add(readerMentions, 'mention');
     add(
       events.where(
         (event) =>
@@ -703,16 +709,16 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
       complete:
           fetched.failed.isEmpty && refill.failed.isEmpty && !readerRead.failed,
     );
-    // Two sources of one category can fail; it keeps what either would.
-    final failed = <String, _Cursor?>{};
-    if (readerRead.failed) _noteFailed(failed, 'mention', null);
-    for (final index in fetched.failed) {
-      _noteFailed(failed, sourceCategories[index], null);
-    }
-    for (final MapEntry(key: index, value: cursor) in refill.failed.entries) {
-      _noteFailed(failed, sourceCategories[index], cursor);
-    }
-    _failedCategories[response] = failed;
+    _failedCategories[response] = {
+      if (readerRead.failed) _readerSource: readerRead.cursor,
+      for (final index in fetched.failed) sourceCategories[index]: null,
+      for (final MapEntry(key: index, value: cursor) in refill.failed.entries)
+        sourceCategories[index]: cursor,
+    };
+    _mentionSources[response] = (
+      direct: {for (final event in directMentions) event.id},
+      reader: {for (final event in readerMentions) event.id},
+    );
     _requestUnknownSenders(
       response,
       ref.read(quietAgentMessagesProvider),
@@ -728,126 +734,6 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
     return (event) =>
         classifier.isQuiet(event, channelType: channelTypes[event.channelId]);
   }
-
-  /// [next], with the rows [shown] still has on screen that a source which
-  /// failed in [next] would still return. Main's rule decides first: a failed
-  /// source's category keeps the rows main would keep past its failed page's
-  /// cursor ([_mainRows]), those still on screen. Proof corrects it both
-  /// ways, and rows past a page's limit are live: a main row is gone when a
-  /// read that returns it surely read past it ([_Reads.sure]); another is
-  /// kept when a failed source returns it and no read that returns it could
-  /// have read that far ([_Reads.far]). A failed source keeps no more rows
-  /// than its limit, counting [next]'s; a deleted row fills no place. It is
-  /// incomplete.
-  HomeFeedResponse _keepFailed(HomeFeedResponse shown, HomeFeedResponse next) {
-    final reads = _reads[next];
-    if (next.complete || reads == null) return next;
-    final loadedIds = {for (final item in next.all) item.id};
-    bool supplies(int source, FeedItem item) =>
-        _supplies(reads.filters[source], item);
-    // Whether [source], read to [cursor] (its end when null), skipped [item].
-    bool passed(int source, _Cursor? cursor, FeedItem item) =>
-        supplies(source, item) &&
-        !(cursor?.precedes(item.createdAt, item.id) ?? false) &&
-        !(reads.pastLimit[source]?.contains(item.id) ?? false);
-    final mainIds = <String>{};
-    final mainRows = <String, List<_Cursor>>{};
-    for (final (source, category) in _sourceCategories.indexed) {
-      List<_Cursor> rowsOf(HomeFeedResponse feed) => [
-        for (final item in feed.all)
-          if (item.category == category)
-            (createdAt: item.createdAt, id: item.id),
-      ]..sort(_cursorOrder);
-      final loaded = rowsOf(next);
-      // A feed without DM channels reads no DMs; the DM read adds mentions.
-      final dms = source == 0 && reads.filters.length > 3;
-      final limit = source >= reads.filters.length
-          ? loaded.length
-          : reads.filters[source].limit + (dms ? reads.filters[3].limit : 0);
-      if (!reads.failed.containsKey(source)) {
-        mainRows[category] = loaded.take(limit).toList();
-        continue;
-      }
-      // Main keeps what its read loaded, then the rows it showed before past
-      // the failed page's cursor, no more than the larger of the two.
-      final cursor = reads.failed[source];
-      final before = _mainRows[shown]?[category] ?? rowsOf(shown);
-      final kept = [
-        ...loaded,
-        for (final row in before)
-          if (!loadedIds.contains(row.id) &&
-              (cursor?.precedes(row.createdAt, row.id) ?? true))
-            row,
-      ].take(before.length > loaded.length ? before.length : loaded.length);
-      mainRows[category] = ([...kept]..sort(_cursorOrder)).take(limit).toList();
-      mainIds.addAll([
-        for (final row in mainRows[category]!)
-          if (!loadedIds.contains(row.id)) row.id,
-      ]);
-    }
-    bool failedSupplies(FeedItem item) =>
-        reads.failed.keys.any((source) => supplies(source, item));
-    bool keeps(FeedItem item) {
-      if (mainIds.contains(item.id)) {
-        return !reads.sure.entries.any((r) => passed(r.key, r.value, item));
-      }
-      return failedSupplies(item) &&
-          !reads.far.entries.any((r) => passed(r.key, r.value, item));
-    }
-
-    final missed = [
-      for (final item in shown.all)
-        if (!loadedIds.contains(item.id) && keeps(item)) item,
-    ];
-    final channels = ref.read(channelsProvider.notifier);
-    bool deleted(FeedItem item) =>
-        channels.isUnreadDeleted(item.id, channelId: item.channelId);
-    final keptIds = <String>{};
-    for (final source in reads.failed.keys) {
-      final window = [
-        for (final item in [...next.all, ...missed])
-          if (supplies(source, item) && !deleted(item)) item,
-      ]..sort(_feedOrder);
-      final limit = reads.filters[source].limit;
-      keptIds.addAll(window.take(limit).map((item) => item.id));
-    }
-    final rows = [
-      ...next.all,
-      for (final item in missed)
-        if (keptIds.contains(item.id) || !failedSupplies(item)) item,
-    ]..sort(_feedOrder);
-    List<FeedItem> of(String category) => [
-      for (final item in rows)
-        if (item.category == category) item,
-    ];
-
-    final kept = HomeFeedResponse(
-      mentions: of('mention'),
-      needsAction: of('needs_action'),
-      activity: of('activity'),
-      agentActivity: of('agent_activity'),
-      complete: false,
-    );
-    _reads[kept] = reads;
-    _mainRows[kept] = mainRows;
-    final gone = {
-      for (final item in [...shown.all, ...?_fellOff[shown]])
-        if (!kept.all.any((row) => row.id == item.id)) item.id: item,
-    }.values.toList()..sort(_feedOrder);
-    _fellOff[kept] = {
-      for (final filter in reads.filters)
-        ...gone.where((item) => _supplies(filter, item)).take(filter.limit),
-    }.toList();
-    return kept;
-  }
-
-  /// Whether the source read with [filter] would return [item], by the
-  /// relay's exact check ([_relayReturns]). The mention, approval and
-  /// agent-activity reads ask for their own kinds; the DM read returns chat
-  /// messages in its DM channels. A row the Inbox counts as a mention only
-  /// by a recipient in another case is not one the mention read returns.
-  static bool _supplies(NostrFilter filter, FeedItem item) =>
-      _relayReturns(filter, item.kind, item.tags);
 
   /// Newest first, ties by ascending id, as the relay pages.
   static int _feedOrder(FeedItem a, FeedItem b) {
