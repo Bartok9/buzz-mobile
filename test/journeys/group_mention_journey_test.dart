@@ -1,14 +1,18 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:convert';
 import 'dart:math' show max;
 
 import 'package:buzz/app.dart';
+import 'package:buzz/features/channels/text_outbox_provider.dart';
+import 'package:buzz/shared/outbox/text_outbox_store.dart';
 import 'package:buzz/features/home/catch_up_feed.dart';
 import 'package:buzz/features/activity/activity_provider.dart';
 import 'package:clock/clock.dart' as fake;
 import 'package:buzz/features/channels/mentions/mentionable_groups_provider.dart';
 import 'package:buzz/shared/relay/relay.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:hooks_riverpod/misc.dart' show Override;
 import 'package:buzz/shared/profile/profile_event_parser.dart';
 import 'package:buzz/shared/profile/user_cache_provider.dart';
 import 'package:buzz/features/channels/message_mention_pill.dart';
@@ -18,6 +22,7 @@ import 'package:buzz/shared/relay/relay_author_provider.dart';
 import 'package:buzz/shared/verified_profiles/verified_profile_discovery_fetch.dart';
 import 'package:buzz/shared/theme/buzz_icons.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:buzz/shared/relay/nip11_document.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nostr/nostr.dart' as nostr;
@@ -1242,7 +1247,7 @@ void main() {
       int clock,
     })
   >
-  startInEng(WidgetTester tester) async {
+  startInEng(WidgetTester tester, {List<Override> overrides = const []}) async {
     final relayKeys = nostr.Keys.generate();
     final avery = nostr.Keys.generate();
     final clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
@@ -1250,6 +1255,7 @@ void main() {
       tester,
       channels: {_general: 'general'},
       overrides: [
+        ...overrides,
         relayDocumentOverride(
           () => Future.value(
             RelayInformation(
@@ -1833,6 +1839,144 @@ void main() {
     expect(
       app.relay.published.where((event) => event.kind == 9000),
       hasLength(2),
+    );
+    await app.quit();
+  });
+
+  // A message that names a group, refused after a newer draft was started,
+  // waits as a Not sent row with its group, and the newer draft stays in the
+  // composer.
+  testWidgets('a group mention refused late waits in Not sent with its group, '
+      'beside the newer draft', (tester) async {
+    // A real outbox, as on a phone: a refusal after a newer draft keeps the
+    // refused message there.
+    final directory = Directory.systemTemp.createTempSync('group-refused');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    // The real-time waits below let platform calls the fake clock otherwise
+    // holds back reach their plugins, which tests do not have.
+    for (final name in const [
+      'app_badge_plus',
+      'com.llfbandit.app_links/events',
+      'dev.fluttercommunity.plus/connectivity_status',
+    ]) {
+      final channel = MethodChannel(name);
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        (_) async => null,
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          null,
+        ),
+      );
+    }
+    final run = await startInEng(
+      tester,
+      overrides: [
+        textOutboxSupportedProvider.overrideWithValue(true),
+        textOutboxScopeProvider.overrideWith(
+          (ref) => (
+            communityId: 'test-community',
+            pubkey: ref.watch(myPubkeyProvider)!,
+          ),
+        ),
+        textOutboxDirectoryProvider.overrideWith((_) async => directory),
+      ],
+    );
+    // The outbox works in real time, off the test's fake clock.
+    Future<void> waitFor(bool Function() ready, String what) async {
+      final stopwatch = Stopwatch()..start();
+      while (!ready()) {
+        if (stopwatch.elapsed >= const Duration(seconds: 30)) {
+          fail('Timed out waiting for $what');
+        }
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 5)),
+        );
+        await tester.pump();
+      }
+    }
+
+    final app = run.app;
+    await app.openTab('Messages');
+    await app.tapText('general');
+    await tester.tap(find.text('Message'));
+    await app.settle(const Duration(seconds: 1));
+    final composer = find.byType(TextField);
+    final popover = find.byKey(const ValueKey('mention-suggestions-popover'));
+    await tester.enterText(composer, '@en');
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(find.descendant(of: popover, matching: find.text('eng')));
+    await app.settle(const Duration(seconds: 1));
+    await tester.enterText(
+      composer,
+      '${tester.widget<TextField>(composer).controller!.text}refused later',
+    );
+    await app.settle(const Duration(seconds: 1));
+    final answer = Completer<void>();
+    app.relay.rejectNext(
+      'restricted: not allowed here',
+      after: answer.future,
+      match: (event) => event.content == '@eng refused later',
+    );
+    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+    await app.settle();
+    await app.tapText('Do nothing');
+    await tester.pump();
+    if (find.byType(TextField).evaluate().isEmpty) {
+      await tester.tap(find.text('Message'));
+      await tester.pump(const Duration(milliseconds: 500));
+    }
+    await tester.enterText(find.byType(TextField), 'newer draft');
+    await tester.pump();
+    answer.complete();
+    await waitFor(
+      () => find.text('Not sent').evaluate().isNotEmpty,
+      'the refused message to be kept',
+    );
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller!.text,
+      'newer draft',
+    );
+    final refused = app
+        .sent(EventKind.streamMessage)
+        .where((event) => event.content == '@eng refused later')
+        .single;
+    expect(refused.tags.where((tag) => tag[0] == 'g').toList(), [
+      ['g', _eng],
+    ]);
+
+    // Retry sends it again with its group.
+    await app.settle(const Duration(seconds: 10));
+    await tester.tap(find.bySemanticsLabel(RegExp('^Retry:? @eng')).first);
+    await app.settle();
+    if (app.sees('Do nothing')) await app.tapText('Do nothing');
+    await waitFor(
+      () =>
+          app
+              .sent(EventKind.streamMessage)
+              .where((event) => event.content == '@eng refused later')
+              .length ==
+          2,
+      'the retry',
+    );
+    await app.settle(const Duration(seconds: 2));
+    final resent = app
+        .sent(EventKind.streamMessage)
+        .where((event) => event.content == '@eng refused later')
+        .toList();
+    expect(resent, hasLength(2));
+    expect(resent.last.tags.where((tag) => tag[0] == 'g').toList(), [
+      ['g', _eng],
+    ]);
+    await waitFor(
+      () => find.text('Not sent').evaluate().isEmpty,
+      'the row to go once it is sent',
+    );
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller!.text,
+      'newer draft',
     );
     await app.quit();
   });
