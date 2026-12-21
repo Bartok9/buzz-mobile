@@ -364,9 +364,17 @@ class VerifiedProfilesNotifier extends Notifier<Map<String, VerifiedProfile>> {
       final Nip11Document discovery;
       try {
         discovery = await ref.read(verifiedProfileDiscoveryFetchProvider)();
-      } catch (_) {
+      } catch (error) {
         if (generation == _generation) {
-          ref.read(relayDocumentReadFailedProvider.notifier).set(baseUrl, true);
+          if (error case Nip11StatusException(statusCode: 404 || 410)) {
+            // A relay with no document has nothing in one: an answer, as
+            // buzz_v1 discovery reads it, not a failure to retry.
+            ref.read(relayDocumentProvider.notifier).update(baseUrl, null);
+          } else {
+            ref
+                .read(relayDocumentReadFailedProvider.notifier)
+                .set(baseUrl, true);
+          }
         }
         rethrow;
       }

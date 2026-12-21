@@ -76,7 +76,8 @@ import '../activity/activity_reader_mentions.dart'
     show
         GroupReadStatus,
         groupReadMarksMayReachPastFrom,
-        groupReadStatusProvider;
+        groupReadStatusProvider,
+        refreshGroupRead;
 import '../activity/inbox_local_state_provider.dart';
 
 part 'catch_up_page/held_position.dart';
@@ -204,10 +205,12 @@ class CatchUpPage extends HookConsumerWidget {
     if (feedReady || incomplete) settledScope.value = scope;
     final feedPending =
         viewer != null &&
-        !feedReady &&
         !incomplete &&
         !cached &&
-        (settledScope.value != scope || digest.isEmpty);
+        ((!feedReady && (settledScope.value != scope || digest.isEmpty)) ||
+            // Nothing to show and the count not final (the group read is
+            // out): the loader, not a blank Home.
+            (!ready && digest.isEmpty));
     final reducedMotion = reduceMotionOf(context);
     final reveal = useAnimationController(
       duration: _feedRevealDuration,

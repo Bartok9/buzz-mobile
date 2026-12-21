@@ -3027,17 +3027,20 @@ void main() {
           container.read(readerMentionRowsProvider.notifier).current,
           isFalse,
         );
-        // Nothing shown flickers: still settled, and the direct reply's
-        // conversation is an attention row.
+        // A held re-read is still settled, and the direct reply's
+        // conversation an attention row. A failed one after a success is
+        // failed until a read succeeds, as a failed source of Activity's own
+        // leaves the count not final: no attention rows.
         expect(
           container.read(groupReadStatusProvider),
-          GroupReadStatus.settled,
+          failing ? GroupReadStatus.failed : GroupReadStatus.settled,
         );
+        final attention = (container.read(attentionGroupsProvider) ?? const [])
+            .expand((group) => group.events)
+            .map((event) => event.id);
         expect(
-          (container.read(attentionGroupsProvider) ?? const [])
-              .expand((group) => group.events)
-              .map((event) => event.id),
-          contains(direct.id),
+          attention,
+          failing ? isNot(contains(direct.id)) : contains(direct.id),
         );
         await tester.drag(
           find
@@ -3081,6 +3084,10 @@ void main() {
         expect(
           container.read(readerMentionRowsProvider.notifier).current,
           isTrue,
+        );
+        expect(
+          container.read(groupReadStatusProvider),
+          GroupReadStatus.settled,
         );
         await app.quit();
       },

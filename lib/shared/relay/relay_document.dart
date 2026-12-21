@@ -4,7 +4,8 @@ import 'relay.dart';
 import 'relay_author_provider.dart';
 
 /// The community's NIP-11 document as its profile discovery last read it, or
-/// null until it has read one in this community. Discovery already downloads
+/// null until it has read one in this community. A relay that answers 404 or
+/// 410 has none: an empty document, offering nothing. Discovery already downloads
 /// the document on each connection, so what else needs from it (such as the
 /// groups a relay routes) reads it here rather than asking the relay again.
 /// A document read for another community never lands here, and switching

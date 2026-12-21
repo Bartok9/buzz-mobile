@@ -18,6 +18,7 @@ import '../../shared/read_state/read_state_provider.dart';
 import '../../shared/relay/relay.dart';
 import '../activity/activity_provider.dart';
 import '../activity/activity_reader_mentions.dart';
+import '../../shared/mentions/mention_tags.dart' show readGroupMentionTags;
 import '../../shared/activity/feed_item.dart';
 import '../activity/inbox_item.dart';
 import '../channels/unread_badge/unread_badge_provider.dart';
@@ -530,7 +531,7 @@ final catchUpIncompleteProvider = Provider<bool>((ref) {
       ref.watch(channelsProvider).hasError ||
       activity.hasError ||
       (!activity.isLoading && activity.value?.complete == false) ||
-      // A group read that failed with nothing loaded.
+      // A group read that failed, until one succeeds.
       ref.watch(groupReadStatusProvider) == GroupReadStatus.failed;
 });
 

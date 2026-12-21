@@ -6,6 +6,7 @@ class _HomeSnapshot {
   final HomeFeedSnapshotStorage storage;
   final HomeFeedSnapshotToken token;
   bool handedOff = false;
+  bool groupsHandedOff = false;
   List<CatchUpEntry>? lastFeed;
 }
 
@@ -74,7 +75,8 @@ final homeCachedFeedProvider = Provider<List<CatchUpEntry>?>((ref) {
   final snapshot = ref.watch(_homeSnapshotProvider);
   if (snapshot == null) return null;
   // Live cards take over once Home's own sources load, before the group read
-  // settles: a saved feed must not hide them.
+  // settles: a saved feed must not hide them (its group cards stay beside
+  // them, see [_homeSavedGroupCardsProvider]).
   if (ref.watch(catchUpFeedReadyProvider)) snapshot.handedOff = true;
   if (snapshot.handedOff) return null;
   if (ref.watch(catchUpIncompleteProvider) &&
@@ -87,6 +89,35 @@ final homeCachedFeedProvider = Provider<List<CatchUpEntry>?>((ref) {
     snapshot.handedOff = true;
     return null;
   }
+  return _restoreHomeCards(ref, snapshot);
+});
+
+/// The saved cards for group mentions, shown beside the live cards from when
+/// those take over until the group read settles: the live feed has no group
+/// mentions before then, and they must not vanish meanwhile.
+final _homeSavedGroupCardsProvider = Provider<List<CatchUpEntry>>((ref) {
+  final snapshot = ref.watch(_homeSnapshotProvider);
+  if (snapshot == null || snapshot.groupsHandedOff) return const [];
+  if (ref.watch(groupReadStatusProvider) == GroupReadStatus.settled) {
+    snapshot.groupsHandedOff = true;
+    return const [];
+  }
+  if (!ref.watch(catchUpFeedReadyProvider)) return const [];
+  return [
+    for (final card in _restoreHomeCards(ref, snapshot) ?? const [])
+      if (_mentionsGroup(card)) card,
+  ];
+});
+
+bool _mentionsGroup(CatchUpEntry card) =>
+    readGroupMentionTags(card.tags).isNotEmpty ||
+    card.channelMessages.any(
+      (event) =>
+          card.mentionIds.contains(event.id) &&
+          readGroupMentionTags(event.tags).isNotEmpty,
+    );
+
+List<CatchUpEntry>? _restoreHomeCards(Ref ref, _HomeSnapshot snapshot) {
   snapshot.storage.addListener(ref.invalidateSelf);
   ref.onDispose(() => snapshot.storage.removeListener(ref.invalidateSelf));
   final cards = snapshot.storage.read(snapshot.token);
@@ -106,11 +137,23 @@ final homeCachedFeedProvider = Provider<List<CatchUpEntry>?>((ref) {
         ?_restoreHomeCard(card, channel, directory, reads, local),
   ];
   return restored.isEmpty ? null : (restored..sort(_compareHomeCards));
-});
+}
 
-final homeVisibleFeedProvider = Provider<List<CatchUpEntry>>(
-  (ref) => ref.watch(homeCachedFeedProvider) ?? ref.watch(catchUpFeedProvider),
-);
+final homeVisibleFeedProvider = Provider<List<CatchUpEntry>>((ref) {
+  final cached = ref.watch(homeCachedFeedProvider);
+  if (cached != null) return cached;
+  final live = ref.watch(catchUpFeedProvider);
+  final saved = ref.watch(_homeSavedGroupCardsProvider);
+  if (saved.isEmpty) return live;
+  final shown = {
+    for (final e in live) ...[e.id, e.messageId],
+  };
+  final extra = [
+    for (final card in saved)
+      if (!shown.contains(card.id) && !shown.contains(card.messageId)) card,
+  ];
+  return extra.isEmpty ? live : ([...live, ...extra]..sort(_compareHomeCards));
+});
 
 HomeFeedSnapshotCard _saveHomeCard(
   CatchUpEntry entry,

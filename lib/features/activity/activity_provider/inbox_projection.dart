@@ -142,7 +142,10 @@ List<InboxItem> _inboxRows(Ref ref, Iterable<FeedItem> items) {
 /// current build, as [ActivityNotifier._requestUnknownSenders] asks, since
 /// the profiles it asks for are written to another provider.
 extension _ReaderMentionSenders on ActivityNotifier {
-  void _followReaderMentionSenders(int generation) {
+  /// Follows what makes items quiet: [requiet] asks for the feed's unknown
+  /// senders, and the relay's mention rows ask for theirs, from one listener
+  /// each on the quiet messages and the channel types.
+  void _followQuietSenders(int generation, void Function() requiet) {
     void ask() {
       final rows = ref.read(readerMentionRowsProvider).rows;
       if (rows.isEmpty) return;
@@ -153,15 +156,20 @@ extension _ReaderMentionSenders on ActivityNotifier {
       });
     }
 
+    void both() {
+      requiet();
+      ask();
+    }
+
+    ref.listen(quietAgentMessagesProvider, (_, _) => both());
+    ref.listen(
+      channelsProvider.select(ActivityNotifier._channelTypesKey),
+      (_, _) => both(),
+    );
     ref.listen(
       readerMentionRowsProvider.select((pair) => pair.rows),
       (_, _) => ask(),
       fireImmediately: true,
-    );
-    ref.listen(quietAgentMessagesProvider, (_, _) => ask());
-    ref.listen(
-      channelsProvider.select(ActivityNotifier._channelTypesKey),
-      (_, _) => ask(),
     );
   }
 }

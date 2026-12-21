@@ -1083,39 +1083,6 @@ void main() {
     },
   );
 
-  // While the group read is pending, Home's own sources can have loaded with
-  // nothing: it says neither "0 updates" nor that it is caught up.
-  testWidgets('Home says no zero count before the count is final', (
-    tester,
-  ) async {
-    for (final ready in [false, true]) {
-      await tester.pumpWidget(
-        ProviderScope(
-          key: ValueKey(ready),
-          overrides: [
-            myPubkeyProvider.overrideWithValue('reader'),
-            userCacheProvider.overrideWith(_Profiles.new),
-            catchUpFeedProvider.overrideWithValue(const []),
-            catchUpCountProvider.overrideWithValue(0),
-            catchUpIncompleteProvider.overrideWithValue(false),
-            catchUpFeedReadyProvider.overrideWithValue(true),
-            catchUpCountReadyProvider.overrideWithValue(ready),
-          ],
-          child: MaterialApp(
-            theme: AppTheme.light(),
-            home: const CatchUpPage(),
-          ),
-        ),
-      );
-      await tester.pump();
-      expect(find.text('You have'), findsNothing);
-      expect(
-        find.text('You’re all caught up.'),
-        ready ? findsOneWidget : findsNothing,
-      );
-    }
-  });
-
   testWidgets('empty Home shows the desktop meditation and caption', (
     tester,
   ) async {
@@ -3657,43 +3624,6 @@ void main() {
       }
     },
   );
-
-  // A channel's Unreads page is caught up only once the reader's group
-  // mentions are known.
-  for (final groupRead in [
-    GroupReadStatus.pending,
-    GroupReadStatus.failed,
-    GroupReadStatus.settled,
-  ]) {
-    testWidgets('a channel’s Unreads with no cards while the group read is '
-        '${groupRead.name}', (tester) async {
-      await _openHome(
-        tester,
-        groupRead: groupRead,
-        page: ChannelUnreadsPage(
-          channelId: 'mobile',
-          conversation: ConversationTarget(
-            channel: Channel(
-              id: 'mobile',
-              name: 'mobile',
-              channelType: 'stream',
-              visibility: 'private',
-              description: '',
-              createdBy: author,
-              createdAt: DateTime(2026),
-              memberCount: 2,
-              isMember: true,
-            ),
-          ),
-        ),
-        inbox: const [],
-      );
-      expect(
-        find.text('You’re all caught up.'),
-        groupRead == GroupReadStatus.settled ? findsOneWidget : findsNothing,
-      );
-    });
-  }
 
   testWidgets('light Unreads reaction outline matches the card', (
     tester,

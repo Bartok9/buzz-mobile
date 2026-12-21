@@ -46,7 +46,8 @@ enum GroupReadStatus {
   /// Not known yet: the relay's document is unread, or the first read is out.
   pending,
 
-  /// The first read failed, and none has loaded since.
+  /// The last read failed, and none has loaded since; any rows an earlier
+  /// read loaded stay on show.
   failed,
 }
 
@@ -65,12 +66,12 @@ final groupReadStatusProvider = Provider<GroupReadStatus>((ref) {
         ? GroupReadStatus.failed
         : GroupReadStatus.pending;
   }
-  if (reader == null || !_mentionKinds.any(reader.kinds.contains)) {
-    return GroupReadStatus.settled;
-  }
+  if (!_inPlay(reader)) return GroupReadStatus.settled;
   final rows = ref.watch(readerMentionRowsProvider);
-  if (rows.loaded) return GroupReadStatus.settled;
-  return rows.failed ? GroupReadStatus.failed : GroupReadStatus.pending;
+  // A failed read is failed until one succeeds, the rows it kept on show,
+  // as a failed refresh of Activity's own sources leaves it incomplete.
+  if (rows.failed) return GroupReadStatus.failed;
+  return rows.loaded ? GroupReadStatus.settled : GroupReadStatus.pending;
 });
 
 /// The stricter check for read marks that reach past what is shown (a
@@ -89,6 +90,14 @@ bool groupReadMarksMayReachPastFrom(WidgetRef ref) =>
       return ref.read(readerMentionRowsProvider.notifier).current;
     }, ref.read(readerGroupMentionsProvider));
 
+/// Whether the relay has a group read of Activity's kinds; without one,
+/// everything behaves as on main.
+bool groupReadInPlayFrom(WidgetRef ref) =>
+    _inPlay(ref.read(readerGroupMentionsProvider));
+
+bool _inPlay(ReaderGroupMentions? reader) =>
+    reader != null && _mentionKinds.any(reader.kinds.contains);
+
 bool _marksMayReachPast(
   GroupReadStatus status,
   bool Function() current,
@@ -96,7 +105,7 @@ bool _marksMayReachPast(
 ) {
   if (status != GroupReadStatus.settled) return false;
   // No group read, or none of Activity's kinds: main.
-  if (reader == null || !_mentionKinds.any(reader.kinds.contains)) return true;
+  if (!_inPlay(reader)) return true;
   return current();
 }
 
@@ -294,7 +303,9 @@ class ReaderMentionRowsNotifier extends Notifier<ReaderMentionRows> {
       }
     } catch (error) {
       debugPrint('[ReaderMentions] history read failed: $error');
-      if (generation == _generation && !state.failed) {
+      // A read queued behind this one decides: until it answers, the
+      // status stays as it was (pending on a first read).
+      if (generation == _generation && !_readQueued && !state.failed) {
         state = (rows: state.rows, loaded: state.loaded, failed: true);
       }
       return;
@@ -316,13 +327,14 @@ class ReaderMentionRowsNotifier extends Notifier<ReaderMentionRows> {
             category: 'mention',
           ),
     ];
-    if (!state.loaded ||
-        state.failed ||
-        !listEquals(
-          [for (final r in state.rows) r.id],
-          [for (final r in next) r.id],
-        )) {
-      state = (rows: next, loaded: true, failed: false);
+    // Unchanged rows keep their list, so a reconnect's read rebuilds no
+    // merge of them.
+    final same = listEquals(
+      [for (final r in state.rows) r.id],
+      [for (final r in next) r.id],
+    );
+    if (!same || !state.loaded || state.failed) {
+      state = (rows: same ? state.rows : next, loaded: true, failed: false);
     }
   }
 

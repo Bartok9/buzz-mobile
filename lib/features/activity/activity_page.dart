@@ -223,9 +223,6 @@ class ActivityPage extends HookConsumerWidget {
 
     // The current read, whose `complete` says whether a source failed.
     final feed = feedAsync.asData?.value;
-    // Whether the reader's group mentions are known (see
-    // [groupReadStatusProvider]).
-    final groupRead = ref.watch(groupReadStatusProvider);
 
     final channels = channelsAsync.asData?.value ?? const <Channel>[];
     final channelById = {for (final c in channels) c.id: c};
@@ -497,6 +494,48 @@ class ActivityPage extends HookConsumerWidget {
       return frontier;
     }
 
+    // Whether the marker [item] would move reads an unread event the row
+    // didn't show, in the current inbox or Activity's feed, or the feed
+    // hasn't loaded. Main's behaviour without a group read.
+    bool outlivedRow(InboxItem item) {
+      if (!groupReadInPlayFrom(ref)) return false;
+      final feed = ref.read(activityProvider);
+      final loaded = feed.asData?.value;
+      if (loaded == null || feed.isLoading) return true;
+      final root = item.conversationId.startsWith('dm:')
+          ? null
+          : item.threadRootId;
+      final channelRead = root == null
+          ? null
+          : groupedChannelReadTimestamp(item);
+      final planned = <String, int>{
+        root != null ? threadContextKey(root) : item.item.channelId!:
+            item.latestActivityAt,
+        if (channelRead != null) channelRead.channelId: channelRead.timestamp,
+      };
+      final reads = ref.read(readStateProvider);
+      int? after(String context) {
+        final now = reads.effectiveTimestamp(context);
+        final next = planned[context];
+        return now == null || next == null ? now ?? next : max(now, next);
+      }
+
+      final shown = groupedInboxItemIds(item).toSet();
+      bool readUnseen(FeedItem e) =>
+          !shown.contains(e.id) &&
+          !isInboxEventRead(e, markerOf: reads.effectiveTimestamp) &&
+          isInboxEventRead(e, markerOf: after);
+      return ref
+              .read(inboxItemsProvider)
+              .any((row) => [row.item, ...row.groupItems].any(readUnseen)) ||
+          [
+            ...loaded.mentions,
+            ...loaded.needsAction,
+            ...loaded.activity,
+            ...loaded.agentActivity,
+          ].any(readUnseen);
+    }
+
     void markItemRead(InboxItem item) {
       final notifier = ref.read(readStateProvider.notifier);
       final inbox = ref.read(inboxLocalStateProvider.notifier);
@@ -527,8 +566,11 @@ class ActivityPage extends HookConsumerWidget {
       notifier.clearCovered(displayed: groupedInboxItemIds(item));
       // Until the group read is current, only what the row shows is read: a
       // conversation or thread marker could read past a group mention not
-      // yet listed.
-      if (!groupReadMarksMayReachPastFrom(ref)) {
+      // yet listed. So too when the row is older than the inbox or the feed
+      // (a swipe or menu outlived it). A row with no channel has no marker
+      // to reach past anything: it is marked done below.
+      if (item.item.channelId != null &&
+          (!groupReadMarksMayReachPastFrom(ref) || outlivedRow(item))) {
         notifier.markMessagesRead({
           for (final e in [item.item, ...item.groupItems]) e.id: e.createdAt,
         });
@@ -786,10 +828,12 @@ class ActivityPage extends HookConsumerWidget {
       bodySliver = const _LoadingSkeleton();
     } else if (visibleItems.isEmpty && manual.isNotEmpty) {
       bodySliver = const SliverToBoxAdapter();
-    } else if (visibleItems.isEmpty && groupRead != GroupReadStatus.settled) {
+    } else if (visibleItems.isEmpty &&
+        // Watched only here, where it changes what shows.
+        ref.watch(groupReadStatusProvider) != GroupReadStatus.settled) {
       // Nothing shows, but group mentions may be missing: never an empty
       // inbox or filter until the group read settles.
-      bodySliver = groupRead == GroupReadStatus.failed
+      bodySliver = ref.read(groupReadStatusProvider) == GroupReadStatus.failed
           ? _FillSurface(child: _ErrorView(onRetry: refresh))
           : const _LoadingSkeleton();
     } else if (visibleItems.isEmpty) {
