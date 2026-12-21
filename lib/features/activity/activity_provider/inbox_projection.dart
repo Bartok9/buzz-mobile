@@ -1,3 +1,5 @@
+// The notifier's own ref, used from _ReaderMentionSenders below.
+// ignore_for_file: invalid_use_of_protected_member
 part of '../activity_provider.dart';
 
 /// Activity items for the DM messages, mentions and eligible thread replies
@@ -132,4 +134,34 @@ List<InboxItem> _inboxRows(Ref ref, Iterable<FeedItem> items) {
     ),
     isDmChannel: (id) => dmChannelIds.contains(id) || hidden.contains(id),
   );
+}
+
+/// The relay's mention rows ask who their senders are too, as the feed's
+/// rows do: when they change, and again when the quiet classifier or the
+/// channel types change (see `requiet` in [ActivityNotifier.build]). After the
+/// current build, as [ActivityNotifier._requestUnknownSenders] asks, since
+/// the profiles it asks for are written to another provider.
+extension _ReaderMentionSenders on ActivityNotifier {
+  void _followReaderMentionSenders(int generation) {
+    void ask() {
+      final rows = ref.read(readerMentionRowsProvider).rows;
+      if (rows.isEmpty) return;
+      scheduleMicrotask(() {
+        if (ref.mounted && generation == _subscriptionGeneration) {
+          requestReaderMentionSenders(ref, rows);
+        }
+      });
+    }
+
+    ref.listen(
+      readerMentionRowsProvider.select((pair) => pair.rows),
+      (_, _) => ask(),
+      fireImmediately: true,
+    );
+    ref.listen(quietAgentMessagesProvider, (_, _) => ask());
+    ref.listen(
+      channelsProvider.select(ActivityNotifier._channelTypesKey),
+      (_, _) => ask(),
+    );
+  }
 }

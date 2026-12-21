@@ -76,6 +76,11 @@ class FakeRelay {
   /// mentions from the next read or delivery.
   late final readerGroups = _ReaderGroups(() => _receipts);
 
+  /// What the relay answers a read of its NIP-11 document with, and how many
+  /// it has answered.
+  int documentStatus = 200;
+  int documentReads = 0;
+
   /// The order the relay received each event in, for [readerGroups].
   final _receivedAt = <String, int>{};
   var _receipts = 0;
@@ -615,6 +620,10 @@ class FakeRelay {
     const community = 'abcdabcd-eeee-abcd-abcd-abcdefabcdef';
     if (request.method == 'GET' &&
         (request.url.path == '/' || request.url.path.isEmpty)) {
+      documentReads++;
+      if (documentStatus != 200) {
+        return http.Response('unavailable', documentStatus);
+      }
       return http.Response(
         jsonEncode({
           'read_state_snapshot': {'version': 1, 'community_id': community},

@@ -289,6 +289,8 @@ class _SliverChannelsList extends HookConsumerWidget {
         ? _QuickFilter.all
         : quick.value;
     final filtered = quickFilter != _QuickFilter.all;
+    final groupReadSettled =
+        ref.watch(groupReadStatusProvider) == GroupReadStatus.settled;
     final pinned = soloSliver == null
         ? null
         : ref.watch(channelPinsProvider).store.channels;
@@ -993,7 +995,12 @@ class _SliverChannelsList extends HookConsumerWidget {
           if (soloSliver != null) inset(keyedSolo!),
           inset(const SliverToBoxAdapter(child: _EmptyState())),
         ],
-        if (!empty && sections.isEmpty && filtered)
+        if (!empty &&
+            sections.isEmpty &&
+            filtered &&
+            // "All caught up" waits until the reader's group mentions are
+            // known, as Home's caught-up state does.
+            (quickFilter != _QuickFilter.unreads || groupReadSettled))
           inset(
             SliverToBoxAdapter(
               child: Padding(

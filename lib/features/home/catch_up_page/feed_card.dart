@@ -163,7 +163,9 @@ class _FeedCard extends HookConsumerWidget {
           ref
               .read(channelsProvider.notifier)
               .hasCompleteUnreadWindow(item.channel.id) &&
-          ref.read(catchUpCountReadyProvider)) {
+          ref.read(catchUpCountReadyProvider) &&
+          // Nor past a group mention not yet read in.
+          groupReadMarksMayReachPastFrom(ref)) {
         ref
             .read(readStateProvider.notifier)
             .markContextRead(frontier, item.at, explicit: true);

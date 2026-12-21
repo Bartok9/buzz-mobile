@@ -534,7 +534,9 @@ final catchUpIncompleteProvider = Provider<bool>((ref) {
       ref.watch(groupReadStatusProvider) == GroupReadStatus.failed;
 });
 
-final catchUpCountReadyProvider = Provider<bool>((ref) {
+/// Whether Home's own sources have loaded, as main judges it, before the
+/// group read: what Home needs to show its cards.
+final catchUpFeedReadyProvider = Provider<bool>((ref) {
   final history = ref.watch(_unreadHistoryReadyProvider);
   final activity = ref.watch(activityProvider);
   return !ref.watch(catchUpIncompleteProvider) &&
@@ -542,9 +544,16 @@ final catchUpCountReadyProvider = Provider<bool>((ref) {
       history.asData?.value == true &&
       !activity.isLoading &&
       activity.asData?.value.complete == true &&
-      ref.watch(groupReadStatusProvider) == GroupReadStatus.settled &&
       ref.watch(readStateProvider).isReady;
 });
+
+/// Whether Home's count and caught-up state are final: its own sources have
+/// loaded and the group read has settled (see [groupReadStatusProvider]).
+final catchUpCountReadyProvider = Provider<bool>(
+  (ref) =>
+      ref.watch(catchUpFeedReadyProvider) &&
+      ref.watch(groupReadStatusProvider) == GroupReadStatus.settled,
+);
 
 final catchUpCountProvider = Provider<int?>((ref) {
   if (ref.watch(myPubkeyProvider) == null) return null;

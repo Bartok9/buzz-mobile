@@ -67,6 +67,8 @@ import 'package:buzz/shared/community/community_membership_provider.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:buzz/shared/mentions/group_read.dart'
+    show GroupReadStatus, groupReadStatusProvider;
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../helpers/navigation_control_finders.dart';
@@ -185,7 +187,12 @@ void main() {
     ConversationStepperSlot? conversationStepper,
     SharedPreferences? prefs,
     TextDirection textDirection = TextDirection.ltr,
+    // A relay with no group read, unless a test says otherwise.
+    Override? groupRead,
   }) {
+    groupRead ??= groupReadStatusProvider.overrideWithValue(
+      GroupReadStatus.settled,
+    );
     final channelsPage = ChannelsPage(
       unreadsPageBuilder: ChannelUnreadsPage.new,
       settingsPageBuilder: _buildSettingsPage,
@@ -199,6 +206,7 @@ void main() {
     );
     return ProviderScope(
       overrides: [
+        groupRead,
         // Provide a fake profile and presence so the avatar doesn't hit the
         // network. [profile] swaps the current user for tests keyed to a
         // different identity (without a signing key the page falls back to it).
@@ -878,6 +886,75 @@ void main() {
       }
     });
   }
+
+  // Unreads says it is all caught up only once the reader's group mentions
+  // are known: not while the group read is pending or has failed.
+  testWidgets('Unreads waits for the group read before calling it caught up', (
+    tester,
+  ) async {
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final team = Channel(
+      id: 'still-team',
+      name: 'still-team',
+      channelType: 'stream',
+      visibility: 'open',
+      description: '',
+      createdBy: 'alice',
+      createdAt: DateTime(2025),
+      memberCount: 2,
+      isMember: true,
+    );
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('messages-display.v1:still', '{"mode":"all"}');
+    final status = ValueNotifier(GroupReadStatus.pending);
+    addTearDown(status.dispose);
+    await tester.pumpWidget(
+      buildTestable(
+        messages: true,
+        prefs: prefs,
+        groupRead: groupReadStatusProvider.overrideWith((ref) {
+          status.addListener(ref.invalidateSelf);
+          ref.onDispose(() => status.removeListener(ref.invalidateSelf));
+          return status.value;
+        }),
+        overrides: [
+          mobileSectionOrderKeyProvider.overrideWithValue('still'),
+          channelsProvider.overrideWith(() => _FakeNotifier([team])),
+          readStateProvider.overrideWith(
+            () => _FakeReadStateNotifier(
+              ReadStateState(
+                isReady: true,
+                pubkey: 'aabb',
+                contexts: {team.id: now},
+                version: 1,
+              ),
+            ),
+          ),
+          activityProvider.overrideWith(
+            () => _MessagesActivityTestFeed(
+              HomeFeedResponse(
+                mentions: const [],
+                needsAction: const [],
+                activity: const [],
+                agentActivity: const [],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Unreads'));
+    await tester.pumpAndSettle();
+    expect(find.text('still-team'), findsNothing);
+    expect(find.text("You're all caught up"), findsNothing);
+    status.value = GroupReadStatus.failed;
+    await tester.pumpAndSettle();
+    expect(find.text("You're all caught up"), findsNothing);
+    status.value = GroupReadStatus.settled;
+    await tester.pumpAndSettle();
+    expect(find.text("You're all caught up"), findsOneWidget);
+  });
 
   testWidgets(
     'search and the chips hold their place for an empty chip and an empty account',

@@ -24,10 +24,35 @@ class RelayDocumentNotifier extends Notifier<RelayInformation?> {
   /// community's relay. An answer that changes nothing notifies no one.
   void update(String baseUrl, Object? document) {
     if (baseUrl != _baseUrl) return;
+    ref.read(relayDocumentReadFailedProvider.notifier).set(baseUrl, false);
     final next = RelayInformation.fromJson(document);
     if (next != state) state = next;
   }
 }
+
+/// Whether the last read of this community's NIP-11 document failed (and
+/// none has been read since): its answer is then not known, rather than
+/// still on its way.
+class RelayDocumentReadFailedNotifier extends Notifier<bool> {
+  late String _baseUrl;
+
+  @override
+  bool build() {
+    _baseUrl = ref.watch(
+      relayConfigProvider.select((config) => config.baseUrl),
+    );
+    return false;
+  }
+
+  void set(String baseUrl, bool failed) {
+    if (baseUrl == _baseUrl && state != failed) state = failed;
+  }
+}
+
+final relayDocumentReadFailedProvider =
+    NotifierProvider<RelayDocumentReadFailedNotifier, bool>(
+      RelayDocumentReadFailedNotifier.new,
+    );
 
 final relayDocumentProvider =
     NotifierProvider<RelayDocumentNotifier, RelayInformation?>(

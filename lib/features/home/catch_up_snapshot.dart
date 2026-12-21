@@ -73,7 +73,9 @@ void useHomeFeedSnapshotCheckpoint(WidgetRef ref) {
 final homeCachedFeedProvider = Provider<List<CatchUpEntry>?>((ref) {
   final snapshot = ref.watch(_homeSnapshotProvider);
   if (snapshot == null) return null;
-  if (ref.watch(catchUpCountReadyProvider)) snapshot.handedOff = true;
+  // Live cards take over once Home's own sources load, before the group read
+  // settles: a saved feed must not hide them.
+  if (ref.watch(catchUpFeedReadyProvider)) snapshot.handedOff = true;
   if (snapshot.handedOff) return null;
   if (ref.watch(catchUpIncompleteProvider) &&
       ref.watch(

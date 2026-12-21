@@ -34,7 +34,9 @@ class ChannelUnreadsPage extends ConsumerWidget {
     final current = ModalRoute.isCurrentOf(context) == true;
     final ready =
         ref.watch(channelsProvider.select((state) => state.hasValue)) &&
-        ref.watch(readStateProvider.select((state) => state.isReady));
+        ref.watch(readStateProvider.select((state) => state.isReady)) &&
+        // Nor before the reader's group mentions are known.
+        ref.watch(groupReadStatusProvider) == GroupReadStatus.settled;
     final channel = ref.watch(
       channelsProvider.select(
         (state) => state.value?.where((c) => c.id == channelId).firstOrNull,

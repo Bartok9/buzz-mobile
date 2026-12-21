@@ -429,9 +429,9 @@ class ActivityPage extends HookConsumerWidget {
       if (!directory.hasCompleteUnreadWindow(id) ||
           feed.isLoading ||
           feed.asData?.value.complete != true ||
-          // Nor before the group read settles: an older group mention not
-          // yet shown could lie past the frontier.
-          ref.read(groupReadStatusProvider) != GroupReadStatus.settled) {
+          // Nor while the group read is not current: an older group mention
+          // not yet shown could lie past the frontier.
+          !groupReadMarksMayReachPastFrom(ref)) {
         return null;
       }
       final current = ref.read(attentionGroups!);
@@ -525,10 +525,10 @@ class ActivityPage extends HookConsumerWidget {
       }
       inbox.clearUnread(groupedInboxItemIds(item));
       notifier.clearCovered(displayed: groupedInboxItemIds(item));
-      // Until the group read settles, only what the row shows is read: a
+      // Until the group read is current, only what the row shows is read: a
       // conversation or thread marker could read past a group mention not
       // yet listed.
-      if (ref.read(groupReadStatusProvider) != GroupReadStatus.settled) {
+      if (!groupReadMarksMayReachPastFrom(ref)) {
         notifier.markMessagesRead({
           for (final e in [item.item, ...item.groupItems]) e.id: e.createdAt,
         });
@@ -742,7 +742,7 @@ class ActivityPage extends HookConsumerWidget {
 
     Future<void> refresh() async {
       // The relay's mention rows too, on their own: nothing waits on them.
-      unawaited(ref.read(readerMentionRowsProvider.notifier).refresh());
+      refreshGroupRead(ref);
       await Future.wait([
         ref.read(activityProvider.notifier).refresh(),
         ref.read(remindersProvider.notifier).refresh(),

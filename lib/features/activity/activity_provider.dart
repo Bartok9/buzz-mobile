@@ -144,6 +144,7 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
 
     ref.listen(quietAgentMessagesProvider, (_, _) => requiet());
     ref.listen(channelsProvider.select(_channelTypesKey), (_, _) => requiet());
+    _followReaderMentionSenders(generation);
 
     // The read can page, so live delivery replays from the start of the
     // read: nothing that arrives while it runs is missed.

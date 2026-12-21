@@ -1,4 +1,5 @@
 import 'package:buzz/shared/relay/relay_author_provider.dart';
+import 'package:buzz/shared/relay/relay.dart';
 import 'package:buzz/shared/relay/relay_document.dart';
 import 'package:hooks_riverpod/misc.dart' show Override;
 
@@ -9,9 +10,17 @@ class _FixedRelayDocument extends RelayDocumentNotifier {
   @override
   RelayInformation? build() {
     // A document that fails to load leaves none, as a failed read does.
-    document().then((info) {
-      if (ref.mounted) state = info;
-    }, onError: (_) {});
+    final baseUrl = ref.read(relayConfigProvider).baseUrl;
+    document().then(
+      (info) {
+        if (ref.mounted) state = info;
+      },
+      onError: (_) {
+        if (ref.mounted) {
+          ref.read(relayDocumentReadFailedProvider.notifier).set(baseUrl, true);
+        }
+      },
+    );
     return super.build();
   }
 

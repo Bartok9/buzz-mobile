@@ -1,319 +1,43 @@
-import 'dart:async';
-import 'dart:math';
-
-import 'package:clock/clock.dart';
-import 'package:flutter/foundation.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../shared/activity/feed_item.dart';
-import '../../shared/agents/is_quiet_agent_message.dart';
 import '../../shared/agents/quiet_agent_messages.dart';
+import '../../shared/relay/relay.dart';
 import '../channels/channel.dart';
 import '../channels/channels_provider.dart';
-import '../../shared/mentions/reader_mentions.dart';
-import '../../shared/relay/relay_document.dart';
-import '../../shared/relay/relay_author_provider.dart' show ReaderGroupMentions;
-import '../../shared/relay/relay.dart';
 import 'inbox_item.dart';
 
-/// The kinds Activity reads mentions of, which the relay's mentions filter is
-/// asked for where it takes them.
-const _mentionKinds = [9, 40002, 1, 45001, 45003];
+export '../../shared/mentions/group_read.dart';
 
-/// The relay's filter reads group mentions over the window it is given.
-const _lookBack = Duration(days: 30);
-
-/// Most rows one read keeps, as Activity's own mentions read.
-const _limit = 50;
-
-/// Most pages read past quiet agent messages, as Activity's own refill.
-const _maxPages = 3;
-
-/// The mentions of the reader the relay's mentions filter returns, its
-/// groups' included, where the relay advertises `live_mentions.reader_groups`:
-/// read over HTTP history and followed by one live REQ, per relay and viewer,
-/// apart from Activity's own reads, which stay as on main. The rows are the
-/// last read that succeeded: a failed read keeps them, and a live mention
-/// reads them again. Empty without the descriptor, which sends nothing.
-/// The relay's mention rows, whether a read of them has ever loaded, and
-/// whether the last one failed (a failed read keeps the rows it showed).
-typedef ReaderMentionRows = ({List<FeedItem> rows, bool loaded, bool failed});
-
-/// Where the group read stands, for everything that judges what Activity
-/// lacks: its empty states, Home's count and caught-up state, the badge, and
-/// how far a read mark may reach.
-enum GroupReadStatus {
-  /// Nothing is missing: the relay has no group read, or it has loaded.
-  settled,
-
-  /// Not known yet: the relay's document is unread, or the first read is out.
-  pending,
-
-  /// The first read failed, and none has loaded since.
-  failed,
+/// Asks for the profiles that say whether [rows]' senders are agents (the
+/// relayed-from ones too), as Activity does for its own rows, so a quiet
+/// agent's post is filtered here as there.
+void requestReaderMentionSenders(Ref ref, List<FeedItem> rows) {
+  final quiet = ref.read(quietAgentMessagesProvider);
+  final channelTypes = {
+    for (final channel
+        in ref.read(channelsProvider).asData?.value ?? const <Channel>[])
+      channel.id: channel.channelType,
+  };
+  final senders = <String>{
+    for (final row in rows)
+      if (row.channelId case final channelId?)
+        ...quiet.unknownSenders(
+          NostrEvent(
+            id: row.id,
+            pubkey: row.pubkey,
+            createdAt: row.createdAt,
+            kind: row.kind,
+            tags: row.tags,
+            content: row.content,
+            sig: '',
+          ),
+          channelType: channelTypes[channelId],
+          channelId: channelId,
+        ),
+  };
+  if (senders.isNotEmpty) requestSenderProfiles(ref, senders);
 }
-
-/// The one check of whether Activity may count on knowing the reader's group
-/// mentions. Settled once the relay's document is read and has no group read
-/// (exactly main), or takes none of Activity's kinds, or once a group read has
-/// loaded. Until then, only what is shown may be marked read, and nothing
-/// may say Activity is empty or caught up.
-final groupReadStatusProvider = Provider<GroupReadStatus>((ref) {
-  final document = ref.watch(relayDocumentProvider);
-  // Asks for the document on each connection.
-  final reader = ref.watch(readerGroupMentionsProvider);
-  if (document == null) return GroupReadStatus.pending;
-  if (reader == null || !_mentionKinds.any(reader.kinds.contains)) {
-    return GroupReadStatus.settled;
-  }
-  final rows = ref.watch(readerMentionRowsProvider);
-  if (rows.loaded) return GroupReadStatus.settled;
-  return rows.failed ? GroupReadStatus.failed : GroupReadStatus.pending;
-});
-
-class ReaderMentionRowsNotifier extends Notifier<ReaderMentionRows> {
-  void Function()? _unsubscribe;
-  Timer? _reread;
-
-  /// Changes with each relay, viewer and connection: what an older one
-  /// started (a read, a live callback) is dropped.
-  int _generation = 0;
-  ({String myPk, ReaderGroupMentions reader})? _active;
-
-  // One read at a time, and one more queued behind it, as Activity's own
-  // refresh is: only a newer read replaces the rows.
-  Future<void>? _readInFlight;
-  int? _readGeneration;
-  bool _readQueued = false;
-
-  @override
-  ReaderMentionRows build() {
-    ref.watch(relayConfigProvider.select((config) => config.baseUrl));
-    final myPk = ref.watch(myPubkeyProvider);
-    final reader = ref.watch(readerGroupMentionsProvider);
-    _stop();
-    final generation = _generation;
-    ref.onDispose(_stop);
-    // A relay that takes none of Activity's mention kinds has nothing to
-    // add: an inactive, settled source, which reads and follows nothing.
-    if (myPk == null ||
-        reader == null ||
-        !_mentionKinds.any(reader.kinds.contains)) {
-      return (rows: const [], loaded: true, failed: false);
-    }
-    // Each connection subscribes and reads afresh; the rows read last stay
-    // through a disconnect.
-    void start() {
-      _stop();
-      _active = (myPk: myPk, reader: reader);
-      // Each connection's read settles the source again: until it answers,
-      // what was missed while away is unknown. The rows stay on show.
-      if (state.loaded || state.failed) {
-        state = (rows: state.rows, loaded: false, failed: false);
-      }
-      unawaited(_subscribe(_generation, myPk, reader));
-      unawaited(_queueRead(_generation));
-    }
-
-    ref.listen(
-      relaySessionProvider.select(
-        (session) => session.status == SessionStatus.connected,
-      ),
-      (_, connected) => connected ? start() : _stop(),
-    );
-    if (ref.read(relaySessionProvider).status == SessionStatus.connected) {
-      Future.microtask(() {
-        if (generation == _generation) start();
-      });
-    }
-    return (rows: const [], loaded: false, failed: false);
-  }
-
-  /// Reads the rows again, as a pull to refresh asks. Nothing waits on it.
-  Future<void> refresh() =>
-      _active == null ? Future.value() : _queueRead(_generation);
-
-  void _stop() {
-    _generation++;
-    _active = null;
-    _unsubscribe?.call();
-    _unsubscribe = null;
-    _reread?.cancel();
-    _reread = null;
-  }
-
-  Future<void> _queueRead(int generation) {
-    if (generation != _generation) return Future.value();
-    _readQueued = true;
-    final inFlight = _readInFlight;
-    if (_readGeneration == generation && inFlight != null) return inFlight;
-    _readGeneration = generation;
-    return _readInFlight = _drainReads(generation);
-  }
-
-  Future<void> _drainReads(int generation) async {
-    try {
-      do {
-        _readQueued = false;
-        final active = _active;
-        if (active == null) return;
-        await _read(generation, active.myPk, active.reader);
-      } while (_readQueued && generation == _generation);
-    } finally {
-      if (_readGeneration == generation) {
-        _readInFlight = null;
-        _readGeneration = null;
-        _readQueued = false;
-      }
-    }
-  }
-
-  /// The live REQ, alone as NIP-LM requires. A mention reads the rows again,
-  /// debounced as Activity's own live refresh is.
-  Future<void> _subscribe(
-    int generation,
-    String myPk,
-    ReaderGroupMentions reader,
-  ) async {
-    final filter = reader.filter(
-      myPk,
-      kinds: _mentionKinds,
-      limit: min(100, reader.maxHistoryLimit),
-      since: clock.now().millisecondsSinceEpoch ~/ 1000 - 5,
-    );
-    if (filter.kinds.isEmpty) return;
-    try {
-      final unsubscribe = await ref
-          .read(relaySessionProvider.notifier)
-          .subscribe(filter, (_) {
-            if (generation != _generation) return;
-            _reread?.cancel();
-            _reread = Timer(
-              const Duration(milliseconds: 50),
-              () => unawaited(_queueRead(generation)),
-            );
-          });
-      if (generation != _generation) {
-        unsubscribe();
-        return;
-      }
-      _unsubscribe = unsubscribe;
-    } catch (error) {
-      debugPrint('[ReaderMentions] live subscription failed: $error');
-    }
-  }
-
-  /// One HTTP history read of the relay's filter over [_lookBack], paged past
-  /// quiet agent messages over HTTP only. Replaces the rows when every page
-  /// it needed loaded; otherwise they stay as they were.
-  Future<void> _read(
-    int generation,
-    String myPk,
-    ReaderGroupMentions reader,
-  ) async {
-    final filter = reader.filter(
-      myPk,
-      kinds: _mentionKinds,
-      limit: _limit,
-      since: clock.now().subtract(_lookBack).millisecondsSinceEpoch ~/ 1000,
-    );
-    if (filter.kinds.isEmpty) return;
-    final session = ref.read(relaySessionProvider.notifier);
-    final rows = <NostrEvent>[];
-    try {
-      var page = await session.queryRelay([filter]);
-      for (var i = 0; generation == _generation; i++) {
-        rows.addAll(page.where((event) => !isQuietAgentMessage(event.tags)));
-        if (page.length < _limit || rows.length >= _limit || i >= _maxPages) {
-          break;
-        }
-        final last = (page..sort(_relayOrder)).last;
-        page = await session.queryRelay([
-          NostrFilter(
-            kinds: filter.kinds,
-            tags: filter.tags,
-            limit: _limit,
-            since: filter.since,
-            until: last.createdAt,
-            extensions: {'before_id': last.id},
-          ),
-        ]);
-      }
-    } catch (error) {
-      debugPrint('[ReaderMentions] history read failed: $error');
-      if (generation == _generation && !state.failed) {
-        state = (rows: state.rows, loaded: state.loaded, failed: true);
-      }
-      return;
-    }
-    if (generation != _generation) return;
-    final me = myPk.toLowerCase();
-    final next = [
-      for (final event in rows.take(_limit))
-        if (event.pubkey.toLowerCase() != me)
-          FeedItem(
-            id: event.id,
-            kind: event.kind,
-            pubkey: event.pubkey,
-            content: event.content,
-            createdAt: event.createdAt,
-            channelId: event.channelId,
-            channelName: '',
-            tags: event.tags,
-            category: 'mention',
-          ),
-    ];
-    if (!state.loaded ||
-        state.failed ||
-        !listEquals(
-          [for (final r in state.rows) r.id],
-          [for (final r in next) r.id],
-        )) {
-      state = (rows: next, loaded: true, failed: false);
-    }
-    _requestSenders(next);
-  }
-
-  /// Asks for the profiles that say whether [rows]' senders are agents (the
-  /// relayed-from ones too), as Activity does for its own rows, so a quiet
-  /// agent's post is filtered here as there.
-  void _requestSenders(List<FeedItem> rows) {
-    final quiet = ref.read(quietAgentMessagesProvider);
-    final channelTypes = {
-      for (final channel
-          in ref.read(channelsProvider).asData?.value ?? const <Channel>[])
-        channel.id: channel.channelType,
-    };
-    final senders = <String>{
-      for (final row in rows)
-        if (row.channelId case final channelId?)
-          ...quiet.unknownSenders(
-            NostrEvent(
-              id: row.id,
-              pubkey: row.pubkey,
-              createdAt: row.createdAt,
-              kind: row.kind,
-              tags: row.tags,
-              content: row.content,
-              sig: '',
-            ),
-            channelType: channelTypes[channelId],
-            channelId: channelId,
-          ),
-    };
-    if (senders.isNotEmpty) requestSenderProfiles(ref, senders);
-  }
-
-  static int _relayOrder(NostrEvent a, NostrEvent b) {
-    final time = b.createdAt.compareTo(a.createdAt);
-    return time != 0 ? time : a.id.compareTo(b.id);
-  }
-}
-
-final readerMentionRowsProvider =
-    NotifierProvider<ReaderMentionRowsNotifier, ReaderMentionRows>(
-      ReaderMentionRowsNotifier.new,
-    );
 
 /// [feed] with the relay's mention rows ([readerMentionRowsProvider]) merged
 /// in by event id. Where both have an event the higher category stands, so a

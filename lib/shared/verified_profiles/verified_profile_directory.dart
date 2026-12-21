@@ -6,6 +6,7 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../relay/gif_capability.dart';
 import '../relay/relay.dart';
+import '../relay/nip11_document.dart';
 import '../relay/relay_document.dart';
 import 'verified_profile.dart';
 import 'verified_profile_discovery_fetch.dart';
@@ -360,7 +361,15 @@ class VerifiedProfilesNotifier extends Notifier<Map<String, VerifiedProfile>> {
       final baseUrl = ref.read(relayConfigProvider).baseUrl;
       final base = Uri.parse(baseUrl);
       final epoch = _factEpoch;
-      final discovery = await ref.read(verifiedProfileDiscoveryFetchProvider)();
+      final Nip11Document discovery;
+      try {
+        discovery = await ref.read(verifiedProfileDiscoveryFetchProvider)();
+      } catch (_) {
+        if (generation == _generation) {
+          ref.read(relayDocumentReadFailedProvider.notifier).set(baseUrl, true);
+        }
+        rethrow;
+      }
       if (generation != _generation) return;
       ref.read(gifCapabilityProvider(base)).update(discovery.document);
       ref
