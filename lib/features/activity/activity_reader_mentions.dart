@@ -7,6 +7,9 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../shared/activity/feed_item.dart';
 import '../../shared/agents/is_quiet_agent_message.dart';
+import '../../shared/agents/quiet_agent_messages.dart';
+import '../channels/channel.dart';
+import '../channels/channels_provider.dart';
 import '../../shared/mentions/reader_mentions.dart';
 import '../../shared/relay/relay_author_provider.dart' show ReaderGroupMentions;
 import '../../shared/relay/relay.dart';
@@ -31,10 +34,18 @@ const _maxPages = 3;
 /// apart from Activity's own reads, which stay as on main. The rows are the
 /// last read that succeeded: a failed read keeps them, and a live mention
 /// reads them again. Empty without the descriptor, which sends nothing.
-/// The relay's mention rows, and whether the last read of them failed: as a
-/// source of Activity's that failed, it keeps the rows it showed and leaves
-/// the feed incomplete until a read succeeds.
-typedef ReaderMentionRows = ({List<FeedItem> rows, bool failed});
+/// The relay's mention rows, whether no read of them has settled yet
+/// ([pending]), and whether the last one failed: as a source of Activity's,
+/// a failed read keeps the rows it showed and leaves the feed incomplete
+/// until a read succeeds.
+typedef ReaderMentionRows = ({List<FeedItem> rows, bool pending, bool failed});
+
+/// Whether the relay's mention rows are what its last read returned: no read
+/// is pending or failed. Swipes and counts that judge what is unread rely on
+/// them only then, as on Activity's own sources being complete.
+extension ReaderMentionRowsSettled on ReaderMentionRows {
+  bool get settled => !pending && !failed;
+}
 
 class ReaderMentionRowsNotifier extends Notifier<ReaderMentionRows> {
   void Function()? _unsubscribe;
@@ -59,7 +70,9 @@ class ReaderMentionRowsNotifier extends Notifier<ReaderMentionRows> {
     _stop();
     final generation = _generation;
     ref.onDispose(_stop);
-    if (myPk == null || reader == null) return (rows: const [], failed: false);
+    if (myPk == null || reader == null) {
+      return (rows: const [], pending: false, failed: false);
+    }
     // Each connection subscribes and reads afresh; the rows read last stay
     // through a disconnect.
     void start() {
@@ -80,7 +93,7 @@ class ReaderMentionRowsNotifier extends Notifier<ReaderMentionRows> {
         if (generation == _generation) start();
       });
     }
-    return (rows: const [], failed: false);
+    return (rows: const [], pending: true, failed: false);
   }
 
   /// Reads the rows again, as a pull to refresh asks. Nothing waits on it.
@@ -196,7 +209,7 @@ class ReaderMentionRowsNotifier extends Notifier<ReaderMentionRows> {
     } catch (error) {
       debugPrint('[ReaderMentions] history read failed: $error');
       if (generation == _generation && !state.failed) {
-        state = (rows: state.rows, failed: true);
+        state = (rows: state.rows, pending: false, failed: true);
       }
       return;
     }
@@ -217,13 +230,44 @@ class ReaderMentionRowsNotifier extends Notifier<ReaderMentionRows> {
             category: 'mention',
           ),
     ];
-    if (state.failed ||
+    if (!state.settled ||
         !listEquals(
           [for (final r in state.rows) r.id],
           [for (final r in next) r.id],
         )) {
-      state = (rows: next, failed: false);
+      state = (rows: next, pending: false, failed: false);
     }
+    _requestSenders(next);
+  }
+
+  /// Asks for the profiles that say whether [rows]' senders are agents (the
+  /// relayed-from ones too), as Activity does for its own rows, so a quiet
+  /// agent's post is filtered here as there.
+  void _requestSenders(List<FeedItem> rows) {
+    final quiet = ref.read(quietAgentMessagesProvider);
+    final channelTypes = {
+      for (final channel
+          in ref.read(channelsProvider).asData?.value ?? const <Channel>[])
+        channel.id: channel.channelType,
+    };
+    final senders = <String>{
+      for (final row in rows)
+        if (row.channelId case final channelId?)
+          ...quiet.unknownSenders(
+            NostrEvent(
+              id: row.id,
+              pubkey: row.pubkey,
+              createdAt: row.createdAt,
+              kind: row.kind,
+              tags: row.tags,
+              content: row.content,
+              sig: '',
+            ),
+            channelType: channelTypes[channelId],
+            channelId: channelId,
+          ),
+    };
+    if (senders.isNotEmpty) requestSenderProfiles(ref, senders);
   }
 
   static int _relayOrder(NostrEvent a, NostrEvent b) {

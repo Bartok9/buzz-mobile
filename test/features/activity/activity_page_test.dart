@@ -20,6 +20,7 @@ import 'package:flutter/foundation.dart';
 import 'package:buzz/features/activity/activity_page.dart';
 import 'package:buzz/features/activity/inbox_item.dart';
 import 'package:buzz/features/activity/activity_provider.dart';
+import 'package:buzz/features/activity/activity_reader_mentions.dart';
 import 'package:buzz/shared/drafts/compose_drafts_provider.dart';
 import 'package:buzz/shared/activity/feed_item.dart';
 import 'package:buzz/shared/activity/thread_participation.dart';
@@ -1115,6 +1116,81 @@ void main() {
       },
     );
   }
+  // Until the relay's mention rows are read, a swipe reads only what it
+  // shows: an older group mention not yet listed could lie behind the
+  // frontier.
+  for (final pending in [true, false]) {
+    testWidgets(
+      'a DM swipe ${pending ? 'reads only the row it shows' : 'reads the conversation'} while the relay’s mention rows are '
+      '${pending ? 'pending' : 'read'}',
+      (tester) async {
+        final dmChannel = Channel(
+          id: 'dm1',
+          name: 'dm',
+          channelType: 'dm',
+          visibility: 'private',
+          description: '',
+          createdBy: 'x',
+          createdAt: DateTime(2025),
+          memberCount: 2,
+          isMember: true,
+          participants: const ['Alice'],
+        );
+        final messages = [
+          for (int i = 0; i < 3; i++)
+            FeedItem(
+              id: 'm-$i',
+              kind: 9,
+              pubkey:
+                  'a11ce00000000000000000000000000000000000000000000000000000000000',
+              content: 'dm body m-$i',
+              createdAt: now - i - 1,
+              channelId: 'dm1',
+              channelName: '',
+              tags: const [],
+              category: 'activity',
+            ),
+        ];
+        final sender = ValueNotifier('People');
+        addTearDown(sender.dispose);
+        await tester.pumpWidget(
+          await buildTestable(
+            senderFilter: sender,
+            forced: const {'dm1': 'dm1'},
+            channels: [dmChannel],
+            feed: HomeFeedResponse(
+              mentions: const [],
+              needsAction: const [],
+              activity: messages,
+              agentActivity: const [],
+            ),
+            groups: Provider<List<AttentionGroup>?>(
+              (_) => [(events: messages, soloMarks: const <String, int>{})],
+            ),
+            overrides: [
+              readerMentionRowsProvider.overrideWith(
+                () => _FixedMentionRows(pending: pending),
+              ),
+            ],
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.drag(_unreadRow('m-0'), const Offset(-600, 0));
+        await tester.pumpAndSettle();
+        final reads = ProviderScope.containerOf(
+          tester.element(find.byType(ActivityPage)),
+        ).read(readStateProvider).contexts;
+        // Pending: each message the row shows, and no frontier for the DM.
+        expect(
+          reads,
+          pending
+              ? {for (var i = 0; i < 3; i++) 'msg:m-$i': now - i - 1}
+              : {'dm1': now - 1},
+        );
+      },
+    );
+  }
+
   testWidgets('multiple top-level messages in one DM render one row', (
     tester,
   ) async {
@@ -2809,4 +2885,13 @@ class _HeldDmActions extends Fake implements ChannelActions {
     started = true;
     return result.future;
   }
+}
+
+class _FixedMentionRows extends ReaderMentionRowsNotifier {
+  _FixedMentionRows({required this.pending});
+  final bool pending;
+
+  @override
+  ReaderMentionRows build() =>
+      (rows: const [], pending: pending, failed: false);
 }

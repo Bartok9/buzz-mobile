@@ -542,6 +542,7 @@ final catchUpCountReadyProvider = Provider<bool>((ref) {
       history.asData?.value == true &&
       !activity.isLoading &&
       activity.asData?.value.complete == true &&
+      ref.watch(readerMentionRowsProvider.select((pair) => pair.settled)) &&
       ref.watch(readStateProvider).isReady;
 });
 

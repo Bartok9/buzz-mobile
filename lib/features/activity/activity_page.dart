@@ -227,6 +227,9 @@ class ActivityPage extends HookConsumerWidget {
     final mentionRowsFailed = ref.watch(
       readerMentionRowsProvider.select((pair) => pair.failed),
     );
+    final mentionRowsPending = ref.watch(
+      readerMentionRowsProvider.select((pair) => pair.pending),
+    );
 
     final channels = channelsAsync.asData?.value ?? const <Channel>[];
     final channelById = {for (final c in channels) c.id: c};
@@ -429,7 +432,10 @@ class ActivityPage extends HookConsumerWidget {
       final feed = ref.read(activityProvider);
       if (!directory.hasCompleteUnreadWindow(id) ||
           feed.isLoading ||
-          feed.asData?.value.complete != true) {
+          feed.asData?.value.complete != true ||
+          // Nor before the relay's mention rows are known: an older group
+          // mention not yet shown could lie past the frontier.
+          !ref.read(readerMentionRowsProvider).settled) {
         return null;
       }
       final current = ref.read(attentionGroups!);
@@ -771,7 +777,9 @@ class ActivityPage extends HookConsumerWidget {
       // A read that failed with nothing to show offers Retry, not an empty
       // inbox.
       bodySliver = _FillSurface(child: _ErrorView(onRetry: refresh));
-    } else if (!hasLoaded && allItems.isEmpty && visibleItems.isEmpty) {
+    } else if ((!hasLoaded || mentionRowsPending) &&
+        allItems.isEmpty &&
+        visibleItems.isEmpty) {
       bodySliver = const _LoadingSkeleton();
     } else if (visibleItems.isEmpty && manual.isNotEmpty) {
       bodySliver = const SliverToBoxAdapter();

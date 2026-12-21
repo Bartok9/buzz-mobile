@@ -24,6 +24,8 @@ import 'package:buzz/shared/theme/buzz_icons.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:buzz/shared/relay/nip11_document.dart';
+import 'package:buzz_extension_api/buzz_extension_api.dart'
+    show QuietAgentConversation;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nostr/nostr.dart' as nostr;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -31,6 +33,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../helpers/fake_relay.dart';
 import '../helpers/relay_document.dart';
 import 'app_journey.dart';
+import 'quiet_agent_journey_support.dart';
 
 const _general = '11111111-1111-4111-8111-111111111111';
 const _eng = '22222222-2222-4222-8222-222222222222';
@@ -2301,11 +2304,19 @@ void main() {
       // mention sent while the phone was out stays out, after a fresh read
       // too. The relay decides this; the phone adds nothing back on a join.
       app.relay.readerGroups.add(_eng);
-      await ProviderScope.containerOf(
-        tester.element(find.byType(App)),
-        listen: false,
-      ).read(activityProvider.notifier).refresh();
+      await app.tapText('All Activity');
+      final pairReads = app.relay.queries
+          .where((q) => q.any((f) => marked(f)))
+          .length;
+      await tester
+          .widget<RefreshIndicator>(find.byType(RefreshIndicator).first)
+          .onRefresh();
       await app.settle();
+      // A fresh read of the relay's mention rows too, where it has them.
+      expect(
+        app.relay.queries.where((q) => q.any((f) => marked(f))).length,
+        readerGroups ? pairReads + 1 : pairReads,
+      );
       expect([
         for (final row in ProviderScope.containerOf(
           tester.element(find.byType(App)),
@@ -2554,6 +2565,133 @@ void main() {
       '@eng missed group': 'mention',
       'missed direct': 'mention',
     });
+    await app.quit();
+  });
+
+  // Until the first read of the relay's mention rows answers, Activity does
+  // not say it is empty and Home's count is not final, as while Activity's
+  // own sources load; its own rows show meanwhile.
+  testWidgets('a pending read of the relay’s mention rows keeps Activity '
+      'from looking empty or counted', (tester) async {
+    // The relay's document arrives once Activity is open.
+    final document = Completer<void>();
+    final app = await AppJourney.start(
+      tester,
+      channels: {_general: 'general'},
+      overrides: [
+        relayDocumentOverride(
+          () => document.future.then(
+            (_) => RelayInformation(
+              self: nostr.Keys.generate().public,
+              extensions: const {
+                'buzz-mentionable-groups',
+                'buzz-live-mentions',
+              },
+              readerGroupMentions: readerGroupMentions,
+            ),
+          ),
+        ),
+      ],
+      beforeLaunch: (app) => app.relay.readerGroups.add(_eng),
+    );
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(App)),
+      listen: false,
+    );
+    await app.openTab('Activity');
+    await app.tapText('All Activity');
+    await app.settle();
+    expect(app.sees('No activity yet'), isTrue);
+    final held = app.relay.delayQuery(markedFilter);
+    document.complete();
+    await app.settle(const Duration(seconds: 1));
+    expect(container.read(activityProvider).value?.complete, isTrue);
+    expect(app.sees('No activity yet'), isFalse);
+    expect(container.read(catchUpCountReadyProvider), isFalse);
+    held.complete();
+    await app.settle();
+    expect(app.sees('No activity yet'), isTrue);
+    expect(container.read(catchUpCountReadyProvider), isTrue);
+    await app.quit();
+  });
+
+  // The relay's mention rows ask for the profiles that say whether their
+  // senders are agents, the relayed-from one too, as Activity's own rows do,
+  // so a quiet agent's group mention is filtered in a named conversation.
+  testWidgets('the relay’s mention rows ask who their relayed senders are', (
+    tester,
+  ) async {
+    final extension = QuietTestExtension();
+    final tess = nostr.Keys.generate();
+    final helper = nostr.Keys.generate();
+    final document = Completer<void>();
+    final app = await AppJourney.start(
+      tester,
+      channels: {_general: 'general'},
+      overrides: [
+        ...quietAgentOverrides(extension),
+        relayDocumentOverride(
+          () => document.future.then(
+            (_) => RelayInformation(
+              self: nostr.Keys.generate().public,
+              extensions: const {
+                'buzz-mentionable-groups',
+                'buzz-live-mentions',
+              },
+              readerGroupMentions: readerGroupMentions,
+            ),
+          ),
+        ),
+      ],
+      beforeLaunch: (app) {
+        app.relay.readerGroups.add(_eng);
+        final clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        // A reply naming only the group, in a thread the phone is not in:
+        // the channel list keeps no unread for it, so only the relay's
+        // mention rows hold it.
+        final root = app.relay.sign(
+          kind: EventKind.streamMessage,
+          content: 'release thread',
+          createdAt: clock - 120,
+          author: tess,
+          tags: [
+            ['h', _general],
+          ],
+        );
+        app.relay.seed([
+          root,
+          app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: '@eng relayed',
+            createdAt: clock - 60,
+            author: tess,
+            tags: [
+              ['h', _general],
+              ['e', root.id, '', 'root'],
+              ['e', root.id, '', 'reply'],
+              ['g', _eng],
+              ['relayed-from', helper.public],
+            ],
+          ),
+        ]);
+      },
+    );
+    await app.openTab('Messages');
+    await app.settle(const Duration(seconds: 12));
+    extension.name([const QuietAgentConversation.channel(_general)]);
+    await app.settle();
+    document.complete();
+    await app.settle(const Duration(seconds: 3));
+    bool asksFor(String key) =>
+        [
+          for (final query in app.relay.queries) ...query,
+          for (final req in app.relay.reqs) ...req.skip(2).whereType<Map>(),
+        ].any(
+          (f) =>
+              ((f['kinds'] as List?)?.contains(0) ?? false) &&
+              ((f['authors'] as List?)?.contains(key) ?? false),
+        );
+    expect(asksFor(helper.public), isTrue);
     await app.quit();
   });
 
