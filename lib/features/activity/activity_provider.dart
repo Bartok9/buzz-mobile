@@ -17,6 +17,9 @@ import 'dm_resurface.dart';
 import '../../shared/activity/feed_item.dart';
 import 'inbox_item.dart';
 
+part 'activity_provider/activity_reads.dart';
+part 'activity_provider/inbox_projection.dart';
+
 typedef DmResurfaceAction = Future<String> Function(List<String> pubkeys);
 
 final dmResurfaceActionProvider = Provider<DmResurfaceAction>(
@@ -55,11 +58,25 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
     46012,
   ];
 
-  /// For each incomplete feed this notifier read, the categories of the
-  /// sources that failed to load, each with how far its own query read
-  /// ([_keepFailed]): the raw relay cursor of its last page that loaded, or
-  /// null when even its first page failed.
-  final _failedCategories = Expando<Map<String, _Cursor?>>();
+  /// How each source of a feed this notifier read went ([_keepFailed]).
+  final _reads = Expando<_Reads>();
+
+  /// For each partial feed, the newest page per source of rows that fell off
+  /// the list, so a websocket read can still show how far it read.
+  final _fellOff = Expando<List<FeedItem>>();
+
+  /// For each partial feed, the rows main would show in each category, as
+  /// main orders them, up to the limits of the reads that supply it. Only
+  /// their ids and times are kept: a row shows only while still on screen.
+  final _mainRows = Expando<Map<String, List<_Cursor>>>();
+
+  /// The category main keeps when each source fails, by filter index.
+  static const _sourceCategories = [
+    'mention',
+    'needs_action',
+    'agent_activity',
+    'activity',
+  ];
 
   void Function()? _unsubscribeAddressed;
   final List<void Function()> _unsubscribeDms = [];
@@ -581,6 +598,13 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
     bool dropped(NostrEvent event) =>
         isQuietAgentMessage(event.tags) || quiet(event);
     final generation = _subscriptionGeneration;
+    // What the feed showed, or let fall off ([_fellOff]), before this
+    // read began, from earlier reads only.
+    final feed = state.asData?.value;
+    final known = <String>{
+      for (final item in [...?feed?.all, if (feed != null) ...?_fellOff[feed]])
+        item.id,
+    };
     final fetched = await _queryWithWebSocketFallback(
       session,
       filters,
@@ -676,11 +700,16 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
       ],
       complete: fetched.failed.isEmpty && refill.failed.isEmpty,
     );
-    _failedCategories[response] = {
-      for (final index in fetched.failed) sourceCategories[index]: null,
-      for (final MapEntry(key: index, value: cursor) in refill.failed.entries)
-        sourceCategories[index]: cursor,
-    };
+    _reads[response] = (
+      failed: <int, _Cursor?>{
+        for (final index in fetched.failed) index: null,
+        ...refill.failed,
+      },
+      sure: refill.sure,
+      far: refill.far,
+      pastLimit: refill.pastLimit,
+      filters: filters,
+    );
     _requestUnknownSenders(
       response,
       ref.read(quietAgentMessagesProvider),
@@ -697,37 +726,97 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
         classifier.isQuiet(event, channelType: channelTypes[event.channelId]);
   }
 
-  /// [next], with [shown]'s rows for each source that failed to load in
-  /// [next]: one that loaded is replaced, even when it is empty now. A failed
-  /// source keeps every row [next] loaded for it first, then [shown]'s rows
-  /// past what its own query read: older than its last page that loaded, so a
-  /// row gone from that part isn't brought back, or any row when even its
-  /// first page failed. Rows other queries loaded into the same category
-  /// (a DM that mentions the reader) say nothing about where that query
-  /// stopped. It keeps no more rows than the larger of its two reads showed,
-  /// so failing again and again never grows it. The result reports the read
+  /// [next], with the rows [shown] still has on screen that a source which
+  /// failed in [next] would still return. Main's rule decides first: a failed
+  /// source's category keeps the rows main would keep past its failed page's
+  /// cursor ([_mainRows]), those still on screen. Proof corrects it both
+  /// ways, and rows past a page's limit are live: a main row is gone when a
+  /// read that returns it surely read past it ([_Reads.sure]); another is
+  /// kept when a failed source returns it and no read that returns it could
+  /// have read that far ([_Reads.far]). A failed source keeps no more rows
+  /// than its limit, counting [next]'s; a deleted row fills no place. It is
   /// incomplete.
   HomeFeedResponse _keepFailed(HomeFeedResponse shown, HomeFeedResponse next) {
-    final failed = _failedCategories[next];
-    if (next.complete || failed == null) return next;
+    final reads = _reads[next];
+    if (next.complete || reads == null) return next;
     final loadedIds = {for (final item in next.all) item.id};
-    List<FeedItem> rows(HomeFeedResponse feed, String category) => [
-      for (final item in feed.all)
-        if (item.category == category) item,
-    ]..sort(_feedOrder);
-    List<FeedItem> of(String category) {
-      final loaded = rows(next, category);
-      if (!failed.containsKey(category)) return loaded;
-      final read = failed[category];
-      final before = rows(shown, category);
-      return [
+    bool supplies(int source, FeedItem item) =>
+        _supplies(reads.filters[source], item);
+    // Whether [source], read to [cursor] (its end when null), skipped [item].
+    bool passed(int source, _Cursor? cursor, FeedItem item) =>
+        supplies(source, item) &&
+        !(cursor?.precedes(item.createdAt, item.id) ?? false) &&
+        !(reads.pastLimit[source]?.contains(item.id) ?? false);
+    final mainIds = <String>{};
+    final mainRows = <String, List<_Cursor>>{};
+    for (final (source, category) in _sourceCategories.indexed) {
+      List<_Cursor> rowsOf(HomeFeedResponse feed) => [
+        for (final item in feed.all)
+          if (item.category == category)
+            (createdAt: item.createdAt, id: item.id),
+      ]..sort(_cursorOrder);
+      final loaded = rowsOf(next);
+      // A feed without DM channels reads no DMs; the DM read adds mentions.
+      final dms = source == 0 && reads.filters.length > 3;
+      final limit = source >= reads.filters.length
+          ? loaded.length
+          : reads.filters[source].limit + (dms ? reads.filters[3].limit : 0);
+      if (!reads.failed.containsKey(source)) {
+        mainRows[category] = loaded.take(limit).toList();
+        continue;
+      }
+      // Main keeps what its read loaded, then the rows it showed before past
+      // the failed page's cursor, no more than the larger of the two.
+      final cursor = reads.failed[source];
+      final before = _mainRows[shown]?[category] ?? rowsOf(shown);
+      final kept = [
         ...loaded,
-        for (final item in before)
-          if (!loadedIds.contains(item.id) &&
-              (read == null || read.precedes(item)))
-            item,
-      ].take(max(before.length, loaded.length)).toList()..sort(_feedOrder);
+        for (final row in before)
+          if (!loadedIds.contains(row.id) &&
+              (cursor?.precedes(row.createdAt, row.id) ?? true))
+            row,
+      ].take(before.length > loaded.length ? before.length : loaded.length);
+      mainRows[category] = ([...kept]..sort(_cursorOrder)).take(limit).toList();
+      mainIds.addAll([
+        for (final row in mainRows[category]!)
+          if (!loadedIds.contains(row.id)) row.id,
+      ]);
     }
+    bool failedSupplies(FeedItem item) =>
+        reads.failed.keys.any((source) => supplies(source, item));
+    bool keeps(FeedItem item) {
+      if (mainIds.contains(item.id)) {
+        return !reads.sure.entries.any((r) => passed(r.key, r.value, item));
+      }
+      return failedSupplies(item) &&
+          !reads.far.entries.any((r) => passed(r.key, r.value, item));
+    }
+
+    final missed = [
+      for (final item in shown.all)
+        if (!loadedIds.contains(item.id) && keeps(item)) item,
+    ];
+    final channels = ref.read(channelsProvider.notifier);
+    bool deleted(FeedItem item) =>
+        channels.isUnreadDeleted(item.id, channelId: item.channelId);
+    final keptIds = <String>{};
+    for (final source in reads.failed.keys) {
+      final window = [
+        for (final item in [...next.all, ...missed])
+          if (supplies(source, item) && !deleted(item)) item,
+      ]..sort(_feedOrder);
+      final limit = reads.filters[source].limit;
+      keptIds.addAll(window.take(limit).map((item) => item.id));
+    }
+    final rows = [
+      ...next.all,
+      for (final item in missed)
+        if (keptIds.contains(item.id) || !failedSupplies(item)) item,
+    ]..sort(_feedOrder);
+    List<FeedItem> of(String category) => [
+      for (final item in rows)
+        if (item.category == category) item,
+    ];
 
     final kept = HomeFeedResponse(
       mentions: of('mention'),
@@ -736,9 +825,26 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
       agentActivity: of('agent_activity'),
       complete: false,
     );
-    _failedCategories[kept] = failed;
+    _reads[kept] = reads;
+    _mainRows[kept] = mainRows;
+    final gone = {
+      for (final item in [...shown.all, ...?_fellOff[shown]])
+        if (!kept.all.any((row) => row.id == item.id)) item.id: item,
+    }.values.toList()..sort(_feedOrder);
+    _fellOff[kept] = {
+      for (final filter in reads.filters)
+        ...gone.where((item) => _supplies(filter, item)).take(filter.limit),
+    }.toList();
     return kept;
   }
+
+  /// Whether the source read with [filter] would return [item], by the
+  /// relay's exact check ([_relayReturns]). The mention, approval and
+  /// agent-activity reads ask for their own kinds; the DM read returns chat
+  /// messages in its DM channels. A row the Inbox counts as a mention only
+  /// by a recipient in another case is not one the mention read returns.
+  static bool _supplies(NostrFilter filter, FeedItem item) =>
+      _relayReturns(filter, item.kind, item.tags);
 
   /// Newest first, ties by ascending id, as the relay pages.
   static int _feedOrder(FeedItem a, FeedItem b) {
@@ -787,18 +893,25 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
   }
 
   /// Quiet agent messages still count against each filter's relay limit, so a
-  /// window full of them can hide older items. For each filter, rebuilds its
-  /// own window from the batched result (the bridge concatenates every
-  /// filter's newest `limit` matches), then pages past a window that lost
-  /// items to the quiet filter, a few pages at most, refilling only up to the
-  /// original limit. A filter whose first read failed isn't paged. Returns
-  /// the non-quiet events found on those pages, and the sources (by index) a
-  /// page read failed for, each with the cursor that page started from.
-  Future<({List<NostrEvent> events, Map<int, _Cursor> failed})>
+  /// window full of them can hide older items. For each filter that loaded,
+  /// rebuilds its window from the batched result (the bridge concatenates
+  /// each filter's newest `limit` matches), then pages past quiet rows, a few
+  /// pages at most, up to the limit. Returns the non-quiet events found and,
+  /// by source, what [_Reads] records.
+  Future<
+    ({
+      List<NostrEvent> events,
+      Map<int, _Cursor> failed,
+      Map<int, _Cursor> sure,
+      Map<int, _Cursor?> far,
+      Map<int, Set<String>> pastLimit,
+    })
+  >
   _refillPastQuiet(
     RelaySessionNotifier session,
     List<NostrFilter> filters,
-    ({List<NostrEvent> events, Set<int> failed}) fetched,
+    _Fetched fetched,
+    Set<String> known,
     int generation,
   ) async {
     const maxPages = 3;
@@ -905,10 +1018,22 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
           break;
         }
         page = window(next.events);
-        final kept = page
-            .where((e) => !isQuietAgentMessage(e.tags))
-            .take(filter.limit - visible)
-            .toList();
+        reached(
+          next.reads == null
+              ? _relayOrder([
+                  for (final event in {
+                    for (final e in next.events) e.id: e,
+                  }.values)
+                    if (_relayReturns(filter, event.kind, event.tags)) event,
+                ])
+              : proof(next.reads!.single),
+          from: last,
+        );
+        final shown = page.where((e) => !isQuietAgentMessage(e.tags)).toList();
+        final kept = shown.take(filter.limit - visible).toList();
+        (pastLimit[index] ??= {}).addAll(
+          shown.skip(kept.length).map((event) => event.id),
+        );
         found.addAll(kept);
         visible += kept.length;
       }
@@ -1072,137 +1197,3 @@ final activityProvider =
     AsyncNotifierProvider<ActivityNotifier, HomeFeedResponse>(
       ActivityNotifier.new,
     );
-
-/// Activity items for the DM messages, mentions and eligible thread replies
-/// the channel list received. Channel discovery already catches up and
-/// subscribes to joined channels, so Activity, the bell and the icon have
-/// these even when a history read fails, lags or misses them, and no extra
-/// subscription or read is needed. They always belong to the current
-/// community: the channel list resets when it changes.
-final observedActivityItemsProvider = Provider<List<FeedItem>>((ref) {
-  final channels =
-      ref.watch(channelsProvider).asData?.value ?? const <Channel>[];
-  final myPk = ref.watch(myPubkeyProvider);
-  return [
-    for (final event
-        in ref.read(channelsProvider.notifier).observedActivityEvents(channels))
-      FeedItem(
-        id: event.id,
-        kind: event.kind,
-        pubkey: event.pubkey,
-        content: event.content,
-        createdAt: event.createdAt,
-        channelId: event.channelId,
-        channelName: '',
-        tags: event.tags,
-        category: myPk != null && tagsAddress(event.tags, myPk)
-            ? 'mention'
-            : 'activity',
-      ),
-  ];
-});
-
-/// Conversation-grouped inbox rows derived from the raw feed. DM messages
-/// group by DM channel so one conversation renders as one row.
-final inboxItemsProvider = Provider<List<InboxItem>>((ref) {
-  final feed = ref.watch(activityProvider).value;
-  final channelsNotifier = ref.read(channelsProvider.notifier);
-  // A mute applies to DM traffic the feed already read, as the channel list
-  // applies it to what it received; follows count only while it's muted, and
-  // a follow change rebuilds this through the channel list. Mentions still
-  // count.
-  ref.watch(channelMutesProvider.select(ActivityNotifier._mutedKey));
-  final muted = mutedChannelIdsOf(ref.read(channelMutesProvider));
-  // Agents found after the feed was read are quiet here too. The channel
-  // list is watched anyway (see [_inboxRows]).
-  final quiet = ref.watch(quietAgentMessagesProvider);
-  final channelTypes = _channelTypes(ref.watch(channelsProvider));
-  bool quieted(FeedItem item) {
-    final channelId = item.channelId;
-    if (channelId == null) return false;
-    if (_isQuietItem(quiet, item, channelTypes)) return true;
-    if (item.category != 'activity') return false;
-    // Plain activity is DM traffic, and an unmuted DM is never filtered.
-    if (!muted.contains(channelId)) return false;
-    return !channelsNotifier.admitsUnread(
-      _itemEvent(item),
-      channelId,
-      isDm: true,
-      muted: muted,
-    );
-  }
-
-  final byId = <String, FeedItem>{
-    for (final item in ref.watch(observedActivityItemsProvider)) item.id: item,
-    // The addressed feed owns category precedence for overlapping events.
-    // The channel list applies live deletions; the feed does not see them.
-    // The relay's mention rows join it first, under the same filters.
-    for (final item in withReaderMentions(
-      feed?.all ?? const <FeedItem>[],
-      ref.watch(readerMentionRowsProvider.select((pair) => pair.rows)),
-    ))
-      if (!quieted(item) &&
-          !channelsNotifier.isUnreadDeleted(item.id, channelId: item.channelId))
-        item.id: item,
-  };
-  return _inboxRows(ref, byId.values);
-});
-
-/// Whether [item], read by the feed earlier, is quiet now.
-bool _isQuietItem(
-  QuietAgentMessages quiet,
-  FeedItem item,
-  Map<String, String> channelTypes,
-) {
-  final channelId = item.channelId;
-  if (channelId == null) return false;
-  return quiet.isQuiet(
-    _itemEvent(item),
-    channelType: channelTypes[channelId],
-    channelId: channelId,
-  );
-}
-
-/// The event [item] was read from, unsigned, for the classifiers.
-NostrEvent _itemEvent(FeedItem item) => NostrEvent(
-  id: item.id,
-  pubkey: item.pubkey,
-  createdAt: item.createdAt,
-  kind: item.kind,
-  tags: item.tags,
-  content: item.content,
-  sig: '',
-);
-
-/// Each listed channel's type, for the quiet classifier: a channel that isn't
-/// listed has no type yet, so agents there aren't quiet.
-Map<String, String> _channelTypes(AsyncValue<List<Channel>> channels) => {
-  for (final channel in channels.asData?.value ?? const <Channel>[])
-    channel.id: channel.channelType,
-};
-
-/// Inbox rows for only the events the channel list received. The icon reads
-/// these while the feed loads, because a loading feed can still hold the
-/// previous community's rows.
-final observedInboxItemsProvider = Provider<List<InboxItem>>(
-  (ref) => _inboxRows(ref, ref.watch(observedActivityItemsProvider)),
-);
-
-List<InboxItem> _inboxRows(Ref ref, Iterable<FeedItem> items) {
-  final channels =
-      ref.watch(channelsProvider).asData?.value ?? const <Channel>[];
-  final dmChannelIds = {
-    for (final channel in channels)
-      if (channel.isDm) channel.id,
-  };
-  // During refresh the feed can still contain messages admitted only
-  // because a now-hidden DM was visible. Addressed posts remain eligible
-  // and still belong to one DM, even after it leaves the channel list.
-  final hidden = ref.read(channelsProvider.notifier).hiddenDmIds;
-  return buildInboxItems(
-    items.where(
-      (item) => item.category != 'activity' || !hidden.contains(item.channelId),
-    ),
-    isDmChannel: (id) => dmChannelIds.contains(id) || hidden.contains(id),
-  );
-}

@@ -63,7 +63,11 @@ final inboxItemsProvider = Provider<List<InboxItem>>((ref) {
     for (final item in ref.watch(observedActivityItemsProvider)) item.id: item,
     // The addressed feed owns category precedence for overlapping events.
     // The channel list applies live deletions; the feed does not see them.
-    for (final item in feed?.all ?? const <FeedItem>[])
+    // The relay's mention rows join it first, under the same filters.
+    for (final item in withReaderMentions(
+      feed?.all ?? const <FeedItem>[],
+      ref.watch(readerMentionRowsProvider.select((pair) => pair.rows)),
+    ))
       if (!quieted(item) &&
           !channelsNotifier.isUnreadDeleted(item.id, channelId: item.channelId))
         item.id: item,
