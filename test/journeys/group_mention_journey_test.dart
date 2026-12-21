@@ -2130,6 +2130,24 @@ void main() {
       } else {
         expect(filters.where(marked), isEmpty);
       }
+      // The relay's filter pages over HTTP history only: no REQ carries it
+      // with a cursor.
+      expect([
+        for (final req in app.relay.reqs)
+          for (final f in req.skip(2).whereType<Map>())
+            if (marked(f) && f['before_id'] != null) f,
+      ], isEmpty);
+      if (readerGroups) {
+        expect(
+          [
+            for (final query in app.relay.queries)
+              for (final f in query)
+                if (marked(f) && f['before_id'] != null) f,
+          ],
+          isNotEmpty,
+          reason: 'paged past quiet posts',
+        );
+      }
       // No group is ever named, by `#g` or `#h`, nor its roster read.
       expect(filters.where((f) => f['#g'] != null), isEmpty);
       expect(filters.where((f) => _namesInH(f, {_eng})), isEmpty);
@@ -2155,150 +2173,145 @@ void main() {
     });
   }
 
-  // The mention category has two reads, the `#p` read and the relay's
-  // mentions filter, and each keeps its own rows and window when the other
-  // fails: a failed read never gives up rows the other could not show, nor
-  // keeps rows only the other returned.
-  for (final (pairFails, newDirect) in [
-    (true, false),
-    (false, false),
-    (false, true),
-  ]) {
-    testWidgets('a failed ${pairFails ? 'mentions-filter' : '`#p`'} read keeps '
-        'its own mention rows, and only those'
-        '${newDirect ? ', when the other returns a new direct mention' : ''}', (
+  // The relay's mention rows are read apart from Activity's own sources and
+  // merged in by id: ordinary rows and live delivery never wait on them, a
+  // failed read keeps the last rows that loaded, and a DM's copy of a group
+  // mention never displaces it.
+  testWidgets('the relay’s mention rows join Activity apart from its own '
+      'reads', (tester) async {
+    final relayKeys = nostr.Keys.generate();
+    final avery = nostr.Keys.generate();
+    const launch = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const dm = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+    var clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    int tick() =>
+        clock = max(clock + 1, fake.clock.now().millisecondsSinceEpoch ~/ 1000);
+    bool marked(Map<String, dynamic> f) =>
+        (f['#t'] as List?)?.contains('buzz:mentions') == true;
+    late Completer<void> slowPair;
+    NostrEvent direct(FakeRelay relay, String text, [int? at]) => relay.sign(
+      kind: EventKind.streamMessage,
+      content: text,
+      createdAt: at ?? tick(),
+      author: avery,
+      tags: [
+        ['h', launch],
+        ['p', relay.pubkey],
+      ],
+    );
+    final app = await AppJourney.start(
       tester,
-    ) async {
-      final relayKeys = nostr.Keys.generate();
-      final avery = nostr.Keys.generate();
-      const launch = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
-      final clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-      late NostrEvent older;
-      final app = await AppJourney.start(
-        tester,
-        channels: {_general: 'general'},
-        overrides: [
-          relayDocumentOverride(
-            () => Future.value(
-              RelayInformation(
-                self: relayKeys.public,
-                extensions: const {
-                  'buzz-mentionable-groups',
-                  'buzz-live-mentions',
-                },
-                readerGroupMentions: readerGroupMentions,
-              ),
+      channels: {_general: 'general'},
+      overrides: [
+        relayDocumentOverride(
+          () => Future.value(
+            RelayInformation(
+              self: relayKeys.public,
+              extensions: const {
+                'buzz-mentionable-groups',
+                'buzz-live-mentions',
+              },
+              readerGroupMentions: readerGroupMentions,
             ),
           ),
-        ],
-        beforeLaunch: (app) {
-          app.relay.readerGroups.add(_eng);
-          older = _groupMention(
-            app.relay,
-            launch,
-            'older group',
-            avery,
-            clock - 4000,
-          );
-          app.relay.seed([
-            older,
-            // A direct mention older than the mentions filter's window: only
-            // the `#p` read ever returns it.
-            if (newDirect)
-              app.relay.sign(
-                kind: EventKind.streamMessage,
-                content: 'forty days old',
-                createdAt: clock - 40 * 24 * 3600,
-                author: avery,
-                tags: [
-                  ['h', launch],
-                  ['p', app.relay.pubkey],
-                ],
-              ),
-            // Where the `#p` read fails, the mentions filter's first page is
-            // full behind a quiet post, so the older one comes from a page
-            // past it.
-            if (!pairFails && !newDirect) ...[
-              for (var i = 0; i < 49; i++)
-                _groupMention(
-                  app.relay,
-                  launch,
-                  'group $i',
-                  avery,
-                  clock - 3000 + i,
-                ),
-              app.relay.sign(
-                kind: EventKind.streamMessage,
-                content: '@eng agents only',
-                createdAt: clock - 100,
-                author: avery,
-                tags: [
-                  ['h', launch],
-                  ['g', _eng],
-                  ['audience', 'agents'],
-                ],
-              ),
-            ],
-          ]);
-        },
-      );
-      final container = ProviderScope.containerOf(
-        tester.element(find.byType(App)),
-        listen: false,
-      );
-      await app.openTab('Activity');
-      await app.settle();
-      Set<String> mentions() => {
-        for (final row in container.read(inboxItemsProvider))
-          for (final item in row.groupItems)
-            if (item.category == 'mention') item.content,
-      };
-      expect(mentions(), contains('@eng older group'));
-
-      bool marked(Map<String, dynamic> f) =>
-          (f['#t'] as List?)?.contains('buzz:mentions') == true;
-      bool failing(Map<String, dynamic> f) => pairFails
-          ? marked(f) && f['before_id'] == null
-          : !marked(f) &&
-                f['#p'] != null &&
-                (f['kinds'] as List?)?.contains(40002) == true &&
-                f['before_id'] == null;
-      if (pairFails || newDirect) {
-        // A new direct mention: here only the read that loads returns it.
+        ),
+      ],
+      beforeLaunch: (app) {
+        app.relay.readerGroups.add(_eng);
         app.relay.seed([
           app.relay.sign(
-            kind: EventKind.streamMessage,
-            content: 'new direct',
-            createdAt: clock - 50,
-            author: avery,
+            kind: 39002,
             tags: [
-              ['h', launch],
+              ['d', dm],
               ['p', app.relay.pubkey],
+              ['p', avery.public],
             ],
           ),
+          app.relay.sign(
+            kind: 39000,
+            tags: [
+              ['d', dm],
+              ['name', 'avery'],
+              ['t', 'dm'],
+              ['private'],
+              ['p', app.relay.pubkey],
+              ['p', avery.public],
+            ],
+          ),
+          // Older than the live REQs' replay.
+          _groupMention(
+            app.relay,
+            launch,
+            'group in history',
+            avery,
+            clock - 100,
+          ),
+          // A DM that names only eng: DM history reads it as activity.
+          _groupMention(app.relay, dm, 'group in our DM', avery, clock - 99),
+          direct(app.relay, 'first direct', clock - 98),
         ]);
-      } else {
-        // The older group mention is deleted: the mentions filter, which
-        // loads, no longer returns it.
-        app.relay.stored.remove(older);
-      }
-      app.relay
-        ..failQuery(failing)
-        ..refuseReq(failing, 'restricted: not now');
-      await container.read(activityProvider.notifier).refresh();
-      await app.settle();
-      expect(container.read(activityProvider).value?.complete, isFalse);
-      if (pairFails) {
-        expect(mentions(), containsAll(['new direct', '@eng older group']));
-      } else if (newDirect) {
-        expect(mentions(), containsAll(['new direct', 'forty days old']));
-      } else {
-        expect(mentions(), isNot(contains('@eng older group')));
-        expect(mentions(), contains('@eng group 0'));
-      }
-      await app.quit();
-    });
-  }
+        // The first read of the relay's mention rows is slow.
+        slowPair = app.relay.delayQuery(marked);
+      },
+    );
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(App)),
+      listen: false,
+    );
+    await app.settle(const Duration(seconds: 1));
+    Map<String, String> rows() => {
+      for (final row in container.read(inboxItemsProvider))
+        for (final item in row.groupItems) item.content: item.category,
+    };
+    // Activity's own rows and its `#p` live subscription do not wait on it.
+    expect(rows()['first direct'], 'mention');
+    expect(rows(), isNot(contains('@eng group in history')));
+    expect(
+      app.relay.reqs.where(
+        (req) => req
+            .skip(2)
+            .whereType<Map<String, dynamic>>()
+            .any(
+              (f) =>
+                  !marked(f) &&
+                  ((f['kinds'] as List?)?.contains(43001) ?? false),
+            ),
+      ),
+      isNotEmpty,
+    );
+    slowPair.complete();
+    await app.openTab('Activity');
+    await app.settle();
+    expect(rows()['@eng group in history'], 'mention');
+    // The DM's copy shows once, as the mention it is.
+    expect(rows()['@eng group in our DM'], 'mention');
+
+    // Live: a group mention reads the rows again.
+    app.relay.deliver(
+      _groupMention(app.relay, launch, 'group live', avery, tick()),
+    );
+    await app.settle();
+    expect(rows()['@eng group live'], 'mention');
+
+    // The next read of them fails, over HTTP: the rows that loaded stay, and
+    // Activity's own rows still update.
+    app.relay.failQuery(marked);
+    app.relay.deliver(direct(app.relay, 'second direct'));
+    await app.settle();
+    expect(rows()['second direct'], 'mention');
+    expect(rows()['@eng group in history'], 'mention');
+    expect(rows()['@eng group live'], 'mention');
+    expect(rows()['@eng group in our DM'], 'mention');
+
+    // Its pages come from HTTP history only: no REQ carries the filter with a
+    // cursor or a window.
+    expect([
+      for (final req in app.relay.reqs)
+        for (final f in req.skip(2).whereType<Map<String, dynamic>>())
+          if (marked(f) && (f['before_id'] != null || f['until'] != null)) f,
+    ], isEmpty);
+    await app.quit();
+  });
 
   // A failed read of the community's groups is said in the picker, with a
   // Retry, rather than shown as a community with no groups.
