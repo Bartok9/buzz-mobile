@@ -17,6 +17,7 @@ import 'package:buzz/shared/relay/relay_author_provider.dart';
 import 'package:buzz/shared/verified_profiles/verified_profile_discovery_fetch.dart';
 import 'package:buzz/shared/theme/buzz_icons.dart';
 import 'package:flutter/material.dart';
+import 'package:buzz/shared/relay/nip11_document.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nostr/nostr.dart' as nostr;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -1474,10 +1475,10 @@ void main() {
               reads++;
               if (!answers) throw Exception('NIP-11 status 503');
               await hold?.future;
-              return {
+              return Nip11Document({
                 'self': relayKeys.public,
                 'supported_extensions': ['buzz-mentionable-groups'],
-              };
+              });
             },
           ),
         ],
@@ -1691,10 +1692,10 @@ void main() {
         verifiedProfileDiscoveryFetchProvider.overrideWith(
           (ref) => () async {
             if (!answers) throw Exception('NIP-11 status 503');
-            return {
+            return Nip11Document({
               'self': relayKeys.public,
               'supported_extensions': ['buzz-mentionable-groups'],
-            };
+            });
           },
         ),
       ],

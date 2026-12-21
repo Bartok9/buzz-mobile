@@ -16,6 +16,7 @@ import 'package:buzz/shared/shortcuts/keyboard_shortcuts.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:buzz/shared/relay/nip11_document.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:hooks_riverpod/misc.dart' show Override;
@@ -380,16 +381,16 @@ void main() {
           return () async {
             if (url.contains('second')) {
               await secondDocument.future;
-              return {'supported_extensions': <String>[]};
+              return Nip11Document({'supported_extensions': <String>[]});
             }
-            return {
+            return Nip11Document({
               'self': relayKeys.public,
               'supported_extensions': [
                 'buzz-mentionable-groups',
                 'buzz-live-mentions',
               ],
               'live_mentions': readerGroupsDescriptor,
-            };
+            });
           };
         }),
       ],

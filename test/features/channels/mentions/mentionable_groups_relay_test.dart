@@ -7,6 +7,7 @@ import 'package:buzz/shared/relay/relay.dart';
 import 'package:buzz/shared/relay/relay_author_provider.dart';
 import 'package:buzz/shared/verified_profiles/verified_profile_discovery_fetch.dart';
 import 'package:fake_async/fake_async.dart';
+import 'package:buzz/shared/relay/nip11_document.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:http/http.dart' as http;
@@ -33,7 +34,7 @@ void main() {
           verifiedProfileDiscoveryFetchProvider.overrideWith(
             (ref) => () async {
               discoveryReads++;
-              return document;
+              return Nip11Document(document);
             },
           ),
           // Any request made outside profile discovery lands here.
@@ -95,10 +96,10 @@ void main() {
           ...relay.overrides,
           verifiedProfileDiscoveryFetchProvider.overrideWith(
             (ref) =>
-                () async => {
+                () async => Nip11Document({
                   'self': keys.public,
                   'supported_extensions': ['buzz-mentionable-groups'],
-                },
+                }),
           ),
         ],
       );
@@ -181,10 +182,10 @@ void main() {
             ...relay.overrides,
             verifiedProfileDiscoveryFetchProvider.overrideWith(
               (ref) =>
-                  () async => {
+                  () async => Nip11Document({
                     'self': keys.public,
                     'supported_extensions': ['buzz-mentionable-groups'],
-                  },
+                  }),
             ),
           ],
         );
@@ -245,10 +246,10 @@ void main() {
               ...relay.overrides,
               verifiedProfileDiscoveryFetchProvider.overrideWith(
                 (ref) =>
-                    () async => {
+                    () async => Nip11Document({
                       'self': keys.public,
                       'supported_extensions': ['buzz-mentionable-groups'],
-                    },
+                    }),
               ),
             ],
           );
@@ -301,10 +302,10 @@ void main() {
             ...relay.overrides,
             verifiedProfileDiscoveryFetchProvider.overrideWith(
               (ref) =>
-                  () async => {
+                  () async => Nip11Document({
                     'self': keys.public,
                     'supported_extensions': ['buzz-mentionable-groups'],
-                  },
+                  }),
             ),
           ],
         );
@@ -387,10 +388,10 @@ void main() {
               ...relay.overrides,
               verifiedProfileDiscoveryFetchProvider.overrideWith(
                 (ref) =>
-                    () async => {
+                    () async => Nip11Document({
                       'self': keys.public,
                       'supported_extensions': ['buzz-mentionable-groups'],
-                    },
+                    }),
               ),
             ],
           );

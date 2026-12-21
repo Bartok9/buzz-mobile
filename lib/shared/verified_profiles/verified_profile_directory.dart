@@ -363,7 +363,9 @@ class VerifiedProfilesNotifier extends Notifier<Map<String, VerifiedProfile>> {
       final discovery = await ref.read(verifiedProfileDiscoveryFetchProvider)();
       if (generation != _generation) return;
       ref.read(gifCapabilityProvider(base)).update(discovery.document);
-      ref.read(relayDocumentProvider.notifier).update(baseUrl, discovery.document);
+      ref
+          .read(relayDocumentProvider.notifier)
+          .update(baseUrl, discovery.document);
       _documentRead = true;
       final result = parseVerifiedProfileDiscovery(discovery.document);
       _discoveryFresh = true;
