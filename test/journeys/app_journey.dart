@@ -87,9 +87,10 @@ class AppJourney {
       ProviderScope(
         key: UniqueKey(),
         overrides: [
-          if (useSavedCommunities)
-            relaySessionProvider.overrideWith(() => relay.session)
-          else
+          if (useSavedCommunities) ...[
+            relaySessionProvider.overrideWith(() => relay.session),
+            relay.documentOverride,
+          ] else
             ...relay.overrides,
           savedPrefsProvider.overrideWithValue(_prefs),
           ageSignalProvider.overrideWith(_AllowedAge.new),

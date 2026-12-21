@@ -223,13 +223,9 @@ class ActivityPage extends HookConsumerWidget {
 
     // The current read, whose `complete` says whether a source failed.
     final feed = feedAsync.asData?.value;
-    // The relay's mention rows count as one of its sources.
-    final mentionRowsFailed = ref.watch(
-      readerMentionRowsProvider.select((pair) => pair.failed),
-    );
-    final mentionRowsPending = ref.watch(
-      readerMentionRowsProvider.select((pair) => pair.pending),
-    );
+    // Whether the reader's group mentions are known (see
+    // [groupReadStatusProvider]).
+    final groupRead = ref.watch(groupReadStatusProvider);
 
     final channels = channelsAsync.asData?.value ?? const <Channel>[];
     final channelById = {for (final c in channels) c.id: c};
@@ -433,9 +429,9 @@ class ActivityPage extends HookConsumerWidget {
       if (!directory.hasCompleteUnreadWindow(id) ||
           feed.isLoading ||
           feed.asData?.value.complete != true ||
-          // Nor before the relay's mention rows are known: an older group
-          // mention not yet shown could lie past the frontier.
-          !ref.read(readerMentionRowsProvider).settled) {
+          // Nor before the group read settles: an older group mention not
+          // yet shown could lie past the frontier.
+          ref.read(groupReadStatusProvider) != GroupReadStatus.settled) {
         return null;
       }
       final current = ref.read(attentionGroups!);
@@ -529,6 +525,15 @@ class ActivityPage extends HookConsumerWidget {
       }
       inbox.clearUnread(groupedInboxItemIds(item));
       notifier.clearCovered(displayed: groupedInboxItemIds(item));
+      // Until the group read settles, only what the row shows is read: a
+      // conversation or thread marker could read past a group mention not
+      // yet listed.
+      if (ref.read(groupReadStatusProvider) != GroupReadStatus.settled) {
+        notifier.markMessagesRead({
+          for (final e in [item.item, ...item.groupItems]) e.id: e.createdAt,
+        });
+        return;
+      }
       final isDmRow = item.conversationId.startsWith('dm:');
       final partialChannelId = rowsArePartial ? item.item.channelId : null;
       if (partialChannelId != null) {
@@ -773,16 +778,20 @@ class ActivityPage extends HookConsumerWidget {
       );
     } else if (allItems.isEmpty &&
         visibleItems.isEmpty &&
-        (feedAsync.hasError || feed?.complete == false || mentionRowsFailed)) {
+        (feedAsync.hasError || feed?.complete == false)) {
       // A read that failed with nothing to show offers Retry, not an empty
       // inbox.
       bodySliver = _FillSurface(child: _ErrorView(onRetry: refresh));
-    } else if ((!hasLoaded || mentionRowsPending) &&
-        allItems.isEmpty &&
-        visibleItems.isEmpty) {
+    } else if (!hasLoaded && allItems.isEmpty && visibleItems.isEmpty) {
       bodySliver = const _LoadingSkeleton();
     } else if (visibleItems.isEmpty && manual.isNotEmpty) {
       bodySliver = const SliverToBoxAdapter();
+    } else if (visibleItems.isEmpty && groupRead != GroupReadStatus.settled) {
+      // Nothing shows, but group mentions may be missing: never an empty
+      // inbox or filter until the group read settles.
+      bodySliver = groupRead == GroupReadStatus.failed
+          ? _FillSurface(child: _ErrorView(onRetry: refresh))
+          : const _LoadingSkeleton();
     } else if (visibleItems.isEmpty) {
       bodySliver = _FillSurface(child: _EmptyFilterState(filter: filter.value));
     } else {

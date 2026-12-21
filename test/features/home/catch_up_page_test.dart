@@ -32,6 +32,7 @@ import 'package:buzz/shared/emoji/emoji_picker.dart';
 import 'package:buzz/shared/theme/theme.dart';
 import 'package:buzz/features/activity/activity_page.dart';
 import 'package:buzz/features/activity/activity_provider.dart';
+import 'package:buzz/features/activity/activity_reader_mentions.dart';
 import 'package:buzz/shared/activity/feed_item.dart';
 import 'package:buzz/features/activity/inbox_item.dart';
 import 'package:buzz/shared/auth/auth.dart';
@@ -321,6 +322,8 @@ Future<void> _openHome(
             ),
           ),
         readStateProvider.overrideWith(reads ?? _Reads.new),
+        // A relay with no group read: Activity's own sources decide.
+        groupReadStatusProvider.overrideWithValue(GroupReadStatus.settled),
         userCacheProvider.overrideWith(_Profiles.new),
         if (activityLoad != null)
           activityProvider.overrideWithBuild((ref, notifier) {

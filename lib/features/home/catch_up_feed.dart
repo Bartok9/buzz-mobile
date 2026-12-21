@@ -530,8 +530,8 @@ final catchUpIncompleteProvider = Provider<bool>((ref) {
       ref.watch(channelsProvider).hasError ||
       activity.hasError ||
       (!activity.isLoading && activity.value?.complete == false) ||
-      // The relay's mention rows count as one of Activity's sources.
-      ref.watch(readerMentionRowsProvider.select((pair) => pair.failed));
+      // A group read that failed with nothing loaded.
+      ref.watch(groupReadStatusProvider) == GroupReadStatus.failed;
 });
 
 final catchUpCountReadyProvider = Provider<bool>((ref) {
@@ -542,7 +542,7 @@ final catchUpCountReadyProvider = Provider<bool>((ref) {
       history.asData?.value == true &&
       !activity.isLoading &&
       activity.asData?.value.complete == true &&
-      ref.watch(readerMentionRowsProvider.select((pair) => pair.settled)) &&
+      ref.watch(groupReadStatusProvider) == GroupReadStatus.settled &&
       ref.watch(readStateProvider).isReady;
 });
 

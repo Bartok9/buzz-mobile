@@ -11,6 +11,7 @@ import '../../shared/agents/quiet_agent_messages.dart';
 import '../channels/channel.dart';
 import '../channels/channels_provider.dart';
 import '../../shared/mentions/reader_mentions.dart';
+import '../../shared/relay/relay_document.dart';
 import '../../shared/relay/relay_author_provider.dart' show ReaderGroupMentions;
 import '../../shared/relay/relay.dart';
 import 'inbox_item.dart';
@@ -34,18 +35,41 @@ const _maxPages = 3;
 /// apart from Activity's own reads, which stay as on main. The rows are the
 /// last read that succeeded: a failed read keeps them, and a live mention
 /// reads them again. Empty without the descriptor, which sends nothing.
-/// The relay's mention rows, whether no read of them has settled yet
-/// ([pending]), and whether the last one failed: as a source of Activity's,
-/// a failed read keeps the rows it showed and leaves the feed incomplete
-/// until a read succeeds.
-typedef ReaderMentionRows = ({List<FeedItem> rows, bool pending, bool failed});
+/// The relay's mention rows, whether a read of them has ever loaded, and
+/// whether the last one failed (a failed read keeps the rows it showed).
+typedef ReaderMentionRows = ({List<FeedItem> rows, bool loaded, bool failed});
 
-/// Whether the relay's mention rows are what its last read returned: no read
-/// is pending or failed. Swipes and counts that judge what is unread rely on
-/// them only then, as on Activity's own sources being complete.
-extension ReaderMentionRowsSettled on ReaderMentionRows {
-  bool get settled => !pending && !failed;
+/// Where the group read stands, for everything that judges what Activity
+/// lacks: its empty states, Home's count and caught-up state, the badge, and
+/// how far a read mark may reach.
+enum GroupReadStatus {
+  /// Nothing is missing: the relay has no group read, or it has loaded.
+  settled,
+
+  /// Not known yet: the relay's document is unread, or the first read is out.
+  pending,
+
+  /// The first read failed, and none has loaded since.
+  failed,
 }
+
+/// The one check of whether Activity may count on knowing the reader's group
+/// mentions. Settled once the relay's document is read and has no group read
+/// (exactly main), or takes none of Activity's kinds, or once a group read has
+/// loaded. Until then, only what is shown may be marked read, and nothing
+/// may say Activity is empty or caught up.
+final groupReadStatusProvider = Provider<GroupReadStatus>((ref) {
+  final document = ref.watch(relayDocumentProvider);
+  // Asks for the document on each connection.
+  final reader = ref.watch(readerGroupMentionsProvider);
+  if (document == null) return GroupReadStatus.pending;
+  if (reader == null || !_mentionKinds.any(reader.kinds.contains)) {
+    return GroupReadStatus.settled;
+  }
+  final rows = ref.watch(readerMentionRowsProvider);
+  if (rows.loaded) return GroupReadStatus.settled;
+  return rows.failed ? GroupReadStatus.failed : GroupReadStatus.pending;
+});
 
 class ReaderMentionRowsNotifier extends Notifier<ReaderMentionRows> {
   void Function()? _unsubscribe;
@@ -75,13 +99,18 @@ class ReaderMentionRowsNotifier extends Notifier<ReaderMentionRows> {
     if (myPk == null ||
         reader == null ||
         !_mentionKinds.any(reader.kinds.contains)) {
-      return (rows: const [], pending: false, failed: false);
+      return (rows: const [], loaded: true, failed: false);
     }
     // Each connection subscribes and reads afresh; the rows read last stay
     // through a disconnect.
     void start() {
       _stop();
       _active = (myPk: myPk, reader: reader);
+      // Each connection's read settles the source again: until it answers,
+      // what was missed while away is unknown. The rows stay on show.
+      if (state.loaded || state.failed) {
+        state = (rows: state.rows, loaded: false, failed: false);
+      }
       unawaited(_subscribe(_generation, myPk, reader));
       unawaited(_queueRead(_generation));
     }
@@ -97,7 +126,7 @@ class ReaderMentionRowsNotifier extends Notifier<ReaderMentionRows> {
         if (generation == _generation) start();
       });
     }
-    return (rows: const [], pending: true, failed: false);
+    return (rows: const [], loaded: false, failed: false);
   }
 
   /// Reads the rows again, as a pull to refresh asks. Nothing waits on it.
@@ -213,7 +242,7 @@ class ReaderMentionRowsNotifier extends Notifier<ReaderMentionRows> {
     } catch (error) {
       debugPrint('[ReaderMentions] history read failed: $error');
       if (generation == _generation && !state.failed) {
-        state = (rows: state.rows, pending: false, failed: true);
+        state = (rows: state.rows, loaded: state.loaded, failed: true);
       }
       return;
     }
@@ -234,12 +263,13 @@ class ReaderMentionRowsNotifier extends Notifier<ReaderMentionRows> {
             category: 'mention',
           ),
     ];
-    if (!state.settled ||
+    if (!state.loaded ||
+        state.failed ||
         !listEquals(
           [for (final r in state.rows) r.id],
           [for (final r in next) r.id],
         )) {
-      state = (rows: next, pending: false, failed: false);
+      state = (rows: next, loaded: true, failed: false);
     }
     _requestSenders(next);
   }

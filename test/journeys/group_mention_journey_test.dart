@@ -4,6 +4,10 @@ import 'dart:convert';
 import 'dart:math' show max;
 
 import 'package:buzz/app.dart';
+import 'package:buzz/shared/activity/feed_item.dart';
+import 'package:buzz/shared/read_state/read_state_provider.dart';
+import 'package:buzz/shared/widgets/inbox_read_swipe.dart';
+import 'package:buzz/features/activity/inbox_read_state.dart';
 import 'package:buzz/features/channels/text_outbox_provider.dart';
 import 'package:buzz/shared/outbox/text_outbox_store.dart';
 import 'package:buzz/features/home/catch_up_feed.dart';
@@ -2569,53 +2573,6 @@ void main() {
     await app.quit();
   });
 
-  // Until the first read of the relay's mention rows answers, Activity does
-  // not say it is empty and Home's count is not final, as while Activity's
-  // own sources load; its own rows show meanwhile.
-  testWidgets('a pending read of the relay’s mention rows keeps Activity '
-      'from looking empty or counted', (tester) async {
-    // The relay's document arrives once Activity is open.
-    final document = Completer<void>();
-    final app = await AppJourney.start(
-      tester,
-      channels: {_general: 'general'},
-      overrides: [
-        relayDocumentOverride(
-          () => document.future.then(
-            (_) => RelayInformation(
-              self: nostr.Keys.generate().public,
-              extensions: const {
-                'buzz-mentionable-groups',
-                'buzz-live-mentions',
-              },
-              readerGroupMentions: readerGroupMentions,
-            ),
-          ),
-        ),
-      ],
-      beforeLaunch: (app) => app.relay.readerGroups.add(_eng),
-    );
-    final container = ProviderScope.containerOf(
-      tester.element(find.byType(App)),
-      listen: false,
-    );
-    await app.openTab('Activity');
-    await app.tapText('All Activity');
-    await app.settle();
-    expect(app.sees('No activity yet'), isTrue);
-    final held = app.relay.delayQuery(markedFilter);
-    document.complete();
-    await app.settle(const Duration(seconds: 1));
-    expect(container.read(activityProvider).value?.complete, isTrue);
-    expect(app.sees('No activity yet'), isFalse);
-    expect(container.read(catchUpCountReadyProvider), isFalse);
-    held.complete();
-    await app.settle();
-    expect(app.sees('No activity yet'), isTrue);
-    expect(container.read(catchUpCountReadyProvider), isTrue);
-    await app.quit();
-  });
-
   // The relay's mention rows ask for the profiles that say whether their
   // senders are agents, the relayed-from one too, as Activity's own rows do,
   // so a quiet agent's group mention is filtered in a named conversation.
@@ -2733,9 +2690,7 @@ void main() {
     await app.openTab('Activity');
     await app.tapText('All Activity');
     await app.settle();
-    final rows = container.read(readerMentionRowsProvider);
-    expect(rows.pending, isFalse);
-    expect(rows.failed, isFalse);
+    expect(container.read(groupReadStatusProvider), GroupReadStatus.settled);
     expect(app.sees('No activity yet'), isTrue);
     expect(container.read(catchUpCountReadyProvider), isTrue);
     expect(
@@ -2748,59 +2703,209 @@ void main() {
     await app.quit();
   });
 
-  // A failed read of the relay's mention rows leaves Activity incomplete, as
-  // a failed source of its own does: with nothing to show it offers Retry,
-  // not an empty inbox, and Home does not call it all caught up. Once a read
-  // has loaded, a later failure keeps its rows on show.
-  testWidgets('a failed read of the relay’s mention rows leaves Activity '
-      'incomplete, and keeps the rows a read loaded', (tester) async {
-    final avery = nostr.Keys.generate();
-    const launch = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
-    final app = await startWithReaderGroups(
-      tester,
-      beforeLaunch: (app) => app.relay
-        ..failQuery(markedFilter)
-        ..refuseReq(markedFilter, 'restricted: not now'),
-    );
-    final container = ProviderScope.containerOf(
-      tester.element(find.byType(App)),
-      listen: false,
-    );
-    await app.openTab('Activity');
-    await app.tapText('All Activity');
-    await app.settle();
-    // Activity's own sources loaded, with nothing.
-    expect(container.read(activityProvider).value?.complete, isTrue);
-    expect(app.sees('Failed to load activity'), isTrue);
-    expect(app.sees('No activity yet'), isFalse);
-    expect(container.read(catchUpIncompleteProvider), isTrue);
+  // Whether the reader's group mentions are known decides, in one place
+  // (groupReadStatusProvider), how far a read mark may reach and whether
+  // anything may look empty or caught up. Until the relay's document is read,
+  // and while it has a group read that has not loaded, a swipe or Mark read
+  // in any view marks only the messages shown, an empty filter shows loading
+  // or Retry, and Home's count and the badge are not ready. Once settled,
+  // or with no group read, it is main.
+  //
+  // The scenario: a thread the phone is not in, where `@eng` names only the
+  // group and a later reply mentions the phone directly.
+  for (final state in [
+    'document unknown',
+    'document failed',
+    'group read pending',
+    'group read failed',
+    'settled',
+    'no group read',
+  ]) {
+    for (final view in ['All', 'Threads', 'Mentions']) {
+      for (final action in ['swipe', 'Mark read']) {
+        testWidgets('group read $state: $action in $view', (tester) async {
+          final avery = nostr.Keys.generate();
+          var clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+          int tick() => clock = max(
+            clock + 1,
+            fake.clock.now().millisecondsSinceEpoch ~/ 1000,
+          );
+          final unsettled = !const {'settled', 'no group read'}.contains(state);
+          // Pending: the document lands, and its read starts, once Activity
+          // is open, so the held read is still out while the test acts.
+          final documentReady = Completer<void>();
+          if (state != 'group read pending') documentReady.complete();
+          final app = await AppJourney.start(
+            tester,
+            channels: {_general: 'general'},
+            overrides: [
+              relayDocumentOverride(() {
+                switch (state) {
+                  case 'document unknown':
+                    return Completer<RelayInformation>().future;
+                  case 'document failed':
+                    return Future.error(Exception('NIP-11 status 503'));
+                  case 'no group read':
+                    return Future.value(
+                      RelayInformation(
+                        self: nostr.Keys.generate().public,
+                        extensions: const {'buzz-mentionable-groups'},
+                      ),
+                    );
+                  default:
+                    return documentReady.future.then(
+                      (_) => RelayInformation(
+                        self: nostr.Keys.generate().public,
+                        extensions: const {
+                          'buzz-mentionable-groups',
+                          'buzz-live-mentions',
+                        },
+                        readerGroupMentions: readerGroupMentions,
+                      ),
+                    );
+                }
+              }),
+            ],
+            beforeLaunch: (app) {
+              app.relay.readerGroups.add(_eng);
+              if (state == 'group read failed') {
+                app.relay
+                  ..failQuery(markedFilter)
+                  ..refuseReq(markedFilter, 'restricted: not now');
+              }
+            },
+          );
+          final container = ProviderScope.containerOf(
+            tester.element(find.byType(App)),
+            listen: false,
+          );
+          await app.openTab('Activity');
+          await app.tapText('All Activity');
+          Completer<void>? held;
+          if (state == 'group read pending') {
+            held = app.relay.delayQuery(markedFilter);
+            documentReady.complete();
+          }
+          await app.settle(const Duration(seconds: 1));
+          // Since the launch, in a thread the phone is not in: a reply that
+          // names only eng, then one that mentions the phone.
+          final root = app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: 'release thread',
+            createdAt: tick(),
+            author: avery,
+            tags: [
+              ['h', _general],
+            ],
+          );
+          List<List<String>> reply() => [
+            ['h', _general],
+            ['e', root.id, '', 'root'],
+            ['e', root.id, '', 'reply'],
+          ];
+          final eng = app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: '@eng sign off?',
+            createdAt: tick(),
+            author: avery,
+            tags: [
+              ...reply(),
+              ['g', _eng],
+            ],
+          );
+          final direct = app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: 'and you, please',
+            createdAt: tick(),
+            author: avery,
+            tags: [
+              ...reply(),
+              ['p', app.relay.pubkey],
+            ],
+          );
+          app.relay
+            ..deliver(root)
+            ..deliver(eng)
+            ..deliver(direct);
+          await app.settle(const Duration(seconds: 1));
+          expect(container.read(groupReadStatusProvider), switch (state) {
+            'group read failed' => GroupReadStatus.failed,
+            'settled' || 'no group read' => GroupReadStatus.settled,
+            _ => GroupReadStatus.pending,
+          });
+          // Home's count and the badge wait for it.
+          if (unsettled) {
+            expect(container.read(catchUpCountReadyProvider), isFalse);
+          }
 
-    // A read that loads shows the group mention, and the state is whole.
-    final clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-    app.relay.seed([
-      _groupMention(app.relay, launch, 'loaded group', avery, clock - 60),
-    ]);
-    await tester
-        .widget<RefreshIndicator>(find.byType(RefreshIndicator).first)
-        .onRefresh();
-    await app.settle();
-    expect(inboxRows(tester)['@eng loaded group'], 'mention');
-    expect(container.read(catchUpIncompleteProvider), isFalse);
+          Future<void> choose(String label) async {
+            await tester.tap(find.byTooltip('Inbox options'));
+            await app.settle(const Duration(milliseconds: 500));
+            await tester.tap(find.text('Activity filters'));
+            await app.settle(const Duration(milliseconds: 500));
+            await tester.tap(find.byKey(ValueKey('activity-choice-$label')));
+            await app.settle(const Duration(milliseconds: 300));
+            final apply = find.byTooltip('Apply filters');
+            if (apply.evaluate().isNotEmpty) await tester.tap(apply);
+            await app.settle(const Duration(milliseconds: 500));
+          }
 
-    // A later read fails: its rows stay on show, and the read is incomplete
-    // again until one loads, as for Activity's own sources.
-    app.relay
-      ..failQuery(markedFilter)
-      ..refuseReq(markedFilter, 'restricted: not now');
-    await tester
-        .widget<RefreshIndicator>(find.byType(RefreshIndicator).first)
-        .onRefresh();
-    await app.settle();
-    expect(inboxRows(tester)['@eng loaded group'], 'mention');
-    expect(app.sees('Failed to load activity'), isFalse);
-    expect(container.read(catchUpIncompleteProvider), isTrue);
-    await app.quit();
-  });
+          // An empty view: no DMs. Loading or Retry until settled.
+          await choose('DMs');
+          expect(app.sees('No direct messages yet'), !unsettled);
+          expect(
+            app.sees('Failed to load activity'),
+            state == 'group read failed',
+          );
+
+          await choose(view);
+          final row = find.ancestor(
+            of: find.byKey(ValueKey('inbox-row-${direct.id}')),
+            matching: find.byWidgetPredicate(
+              (widget) => widget is InboxReadSwipe && !widget.isRead,
+            ),
+          );
+          if (action == 'swipe') {
+            await tester.drag(row.first, const Offset(-600, 0));
+          } else {
+            await tester.longPress(row.first);
+            await app.settle(const Duration(milliseconds: 500));
+            await tester.tap(find.text('Mark as read'));
+          }
+          await app.settle(const Duration(seconds: 1));
+          bool engRead() => isInboxEventRead(
+            FeedItem(
+              id: eng.id,
+              kind: eng.kind,
+              pubkey: eng.pubkey,
+              content: eng.content,
+              createdAt: eng.createdAt,
+              channelId: _general,
+              channelName: '',
+              tags: eng.tags,
+              category: 'mention',
+            ),
+            markerOf: container.read(readStateProvider).effectiveTimestamp,
+          );
+          // Unsettled: only the shown reply is read. Main moves the thread's
+          // marker past the earlier reply.
+          expect(engRead(), !unsettled);
+          if (held != null) {
+            // Once the read lands, `@eng` is listed, still unread.
+            held.complete();
+            await app.settle();
+            expect(
+              container.read(groupReadStatusProvider),
+              GroupReadStatus.settled,
+            );
+            expect(inboxRows(tester)['@eng sign off?'], 'mention');
+            expect(engRead(), isFalse);
+          }
+          await app.quit();
+        });
+      }
+    }
+  }
 
   // A failed read of the community's groups is said in the picker, with a
   // Retry, rather than shown as a community with no groups.

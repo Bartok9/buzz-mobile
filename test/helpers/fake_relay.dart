@@ -7,6 +7,7 @@ import 'package:buzz/shared/auth/auth_provider.dart';
 import 'package:buzz/shared/relay/relay.dart';
 import 'package:buzz/shared/relay/read_state_snapshot.dart';
 import 'package:buzz/shared/relay/relay_query_response.dart';
+import 'package:buzz/shared/verified_profiles/verified_profile_discovery_fetch.dart';
 import 'package:clock/clock.dart';
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter_test/flutter_test.dart';
@@ -141,7 +142,18 @@ class FakeRelay {
     relaySessionProvider.overrideWith(() => session),
     relayConfigProvider.overrideWith(() => _FixedRelayConfig(keys.nsec)),
     authProvider.overrideWith(_SignedInAuth.new),
+    documentOverride,
   ];
+
+  /// The relay's NIP-11 document comes from this relay too, as from a real
+  /// one: without it, nothing would know the relay has no group read.
+  Override get documentOverride =>
+      verifiedProfileHttpClientProvider.overrideWithValue(
+        MockClient(
+          (request) =>
+              (otherHosts[request.url.host] ?? this)._handleHttp(request),
+        ),
+      );
 
   /// Answers the next REQ with a filter [match] accepts with CLOSED [message]
   /// instead of admitting it.
@@ -601,7 +613,8 @@ class FakeRelay {
 
   Future<http.Response> _handleHttp(http.Request request) async {
     const community = 'abcdabcd-eeee-abcd-abcd-abcdefabcdef';
-    if (request.method == 'GET' && request.url.path == '/') {
+    if (request.method == 'GET' &&
+        (request.url.path == '/' || request.url.path.isEmpty)) {
       return http.Response(
         jsonEncode({
           'read_state_snapshot': {'version': 1, 'community_id': community},

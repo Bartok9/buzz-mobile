@@ -8,11 +8,17 @@ class _FixedRelayDocument extends RelayDocumentNotifier {
 
   @override
   RelayInformation? build() {
+    // A document that fails to load leaves none, as a failed read does.
     document().then((info) {
       if (ref.mounted) state = info;
-    });
+    }, onError: (_) {});
     return super.build();
   }
+
+  /// The document is the test's: what profile discovery reads from the
+  /// test relay does not replace it.
+  @override
+  void update(String baseUrl, Object? document) {}
 }
 
 /// The community's NIP-11 document as [document] gives it, once it does:
