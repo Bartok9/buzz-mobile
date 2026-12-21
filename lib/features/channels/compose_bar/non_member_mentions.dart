@@ -289,8 +289,16 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
     for (final (i, group) in groupPicks.indexed) group.groupId!: rosters[i],
   };
   // Checked again after the reads: a group turned off meanwhile sends as
-  // text.
-  final mentions = _withCurrentGroups(ref.read, requested, verdicts);
+  // text. Never the other way: a group judged text before its roster was read
+  // stays text, since neither the reach check nor the prompt saw its members.
+  final kept = {for (final group in groupPicks) group.groupId};
+  final mentions = [
+    for (final m in _withCurrentGroups(ref.read, requested, verdicts))
+      if (m.groupId != null && !kept.contains(m.groupId))
+        MentionCandidate(pubkey: m.pubkey, displayName: m.displayName)
+      else
+        m,
+  ];
   if (draftMembers != null) {
     return _NonMemberMentionScan(
       mentions: mentions,
