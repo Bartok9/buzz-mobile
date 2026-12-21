@@ -366,10 +366,18 @@ class VerifiedProfilesNotifier extends Notifier<Map<String, VerifiedProfile>> {
         discovery = await ref.read(verifiedProfileDiscoveryFetchProvider)();
       } catch (error) {
         if (generation == _generation) {
-          if (error case Nip11StatusException(statusCode: 404 || 410)) {
+          final absent =
+              error is Nip11StatusException &&
+              (error.statusCode == 404 || error.statusCode == 410);
+          final known = ref.read(relayDocumentProvider) != null;
+          if (absent && !known) {
             // A relay with no document has nothing in one: an answer, as
             // buzz_v1 discovery reads it, not a failure to retry.
             ref.read(relayDocumentProvider.notifier).update(baseUrl, null);
+          } else if (absent) {
+            // A document read before, now gone: it stands, with what it
+            // offers, and the read is a failure a refresh retries.
+            ref.read(relayDocumentLostProvider.notifier).set(baseUrl, true);
           } else {
             ref
                 .read(relayDocumentReadFailedProvider.notifier)

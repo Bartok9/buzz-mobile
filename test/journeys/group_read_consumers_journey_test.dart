@@ -9,6 +9,7 @@ import 'package:buzz/features/channels/open_conversation.dart';
 import 'package:buzz/features/home/catch_up_page.dart';
 import 'package:buzz/shared/activity/feed_item.dart';
 import 'package:buzz/shared/home/home_feed_snapshot_storage.dart';
+import 'package:buzz/shared/mentions/group_read.dart';
 import 'package:buzz/shared/read_state/read_state_provider.dart';
 import 'package:buzz/shared/relay/relay.dart';
 import 'package:buzz/shared/relay/relay_author_provider.dart';
@@ -91,6 +92,9 @@ void main() {
     ('Home', 'saved group card'),
     ('Activity', 'stale row'),
     ('Activity', 'no-channel row'),
+    ('Activity', 'lost document'),
+    ('Activity', 'queued read'),
+    ('Activity', 'queued failures'),
   ]) {
     testWidgets('group read: $view, $scenario', (tester) async {
       final avery = nostr.Keys.generate();
@@ -103,9 +107,13 @@ void main() {
       // On a cold start, the relay's document answers only when the test
       // says: until then the group read is pending.
       final document = Completer<void>();
-      if (scenario != 'cold start' && scenario != 'no-channel row') {
-        document.complete();
-      }
+      const heldDocument = {
+        'cold start',
+        'no-channel row',
+        'queued read',
+        'queued failures',
+      };
+      if (!heldDocument.contains(scenario)) document.complete();
       final app = await AppJourney.start(
         tester,
         channels: {_general: 'general'},
@@ -113,7 +121,7 @@ void main() {
           homeFeedSnapshotStorageProvider.overrideWithValue(saved),
           // Without a document override, the relay's own answer (404) is
           // read by discovery.
-          if (scenario != 'no document')
+          if (scenario != 'no document' && scenario != 'lost document')
             relayDocumentOverride(
               () => document.future.then(
                 (_) => RelayInformation(
@@ -136,6 +144,15 @@ void main() {
                 ..refuseReq(_marked, 'restricted: not now');
             case 'no document':
               app.relay.documentStatus = 404;
+            case 'lost document':
+              // The relay's own document offers the group read.
+              app.relay.document = {
+                'supported_extensions': [
+                  'buzz-mentionable-groups',
+                  'buzz-live-mentions',
+                ],
+                'live_mentions': readerGroupsDescriptor,
+              };
           }
         },
       );
@@ -225,6 +242,13 @@ void main() {
 
       // Each view's way to try again: its Retry, or for Home, which has
       // none, the next connection.
+      Future<void> pullToRefresh({bool settle = true}) async {
+        await tester
+            .widget<RefreshIndicator>(find.byType(RefreshIndicator).first)
+            .onRefresh();
+        if (settle) await app.settle();
+      }
+
       Future<void> retry() async {
         if (view == 'Home') {
           app.relay.drop();
@@ -271,6 +295,88 @@ void main() {
           expectShows('settled');
         case 'no document':
           await open();
+          expectShows('settled');
+        case 'lost document':
+          await open();
+          app.relay.deliver(
+            app.relay.sign(
+              kind: EventKind.streamMessage,
+              content: '@eng ship it',
+              createdAt: tick(),
+              author: avery,
+              tags: [
+                ['h', _general],
+                ['g', _eng],
+              ],
+            ),
+          );
+          await app.settle();
+          expect(app.sees('ship it'), isTrue, reason: '${app.screen}');
+          expect(
+            container().read(groupReadStatusProvider),
+            GroupReadStatus.settled,
+          );
+          // The next connection reads the document again, and it is gone:
+          // the descriptor read before stands, with its rows, and the
+          // group read is failed.
+          final reads = app.relay.documentReads;
+          app.relay
+            ..documentStatus = 404
+            ..drop();
+          await app.settle();
+          expect(app.relay.documentReads, greaterThan(reads));
+          expect(app.sees('ship it'), isTrue, reason: '${app.screen}');
+          expect(
+            container().read(groupReadStatusProvider),
+            GroupReadStatus.failed,
+          );
+          // Back again: a pull to refresh reads it, and settles.
+          app.relay.documentStatus = 200;
+          await pullToRefresh();
+          expect(
+            container().read(groupReadStatusProvider),
+            GroupReadStatus.settled,
+          );
+          expect(app.sees('ship it'), isTrue, reason: '${app.screen}');
+        case 'queued read':
+          // A failed read with one read queued behind it stays pending, and
+          // settles when that read succeeds.
+          final first = Completer<void>();
+          final second = app.relay.delayQuery(_marked);
+          app.relay.failQuery(_marked, after: first.future);
+          await open();
+          document.complete();
+          await app.settle(const Duration(seconds: 1));
+          expectShows('loading');
+          await pullToRefresh(settle: false);
+          first.complete();
+          await app.settle(const Duration(seconds: 1));
+          expectShows('loading');
+          second.complete();
+          await app.settle();
+          expectShows('settled');
+        case 'queued failures':
+          // A second failure in a row is failed, though a refresh is
+          // queued behind it; the queued read still runs, and settles.
+          final first = Completer<void>();
+          final second = Completer<void>();
+          app.relay
+            ..failQuery(_marked, after: first.future)
+            ..failQuery(_marked, after: second.future);
+          final third = app.relay.delayQuery(_marked);
+          await open();
+          document.complete();
+          await app.settle(const Duration(seconds: 1));
+          await pullToRefresh(settle: false);
+          first.complete();
+          await app.settle(const Duration(seconds: 1));
+          expectShows('loading');
+          await pullToRefresh(settle: false);
+          second.complete();
+          await app.settle(const Duration(seconds: 1));
+          expectShows('failed');
+          third.complete();
+          await app.settle();
           expectShows('settled');
         case 'saved group card':
           app.relay.deliver(

@@ -26,6 +26,7 @@ class RelayDocumentNotifier extends Notifier<RelayInformation?> {
   void update(String baseUrl, Object? document) {
     if (baseUrl != _baseUrl) return;
     ref.read(relayDocumentReadFailedProvider.notifier).set(baseUrl, false);
+    ref.read(relayDocumentLostProvider.notifier).set(baseUrl, false);
     final next = RelayInformation.fromJson(document);
     if (next != state) state = next;
   }
@@ -49,6 +50,14 @@ class RelayDocumentReadFailedNotifier extends Notifier<bool> {
     if (baseUrl == _baseUrl && state != failed) state = failed;
   }
 }
+
+/// Whether, after this community's document was read, a later read of it
+/// answered 404 or 410 and none has been read since. The last
+/// document read stands meanwhile.
+final relayDocumentLostProvider =
+    NotifierProvider<RelayDocumentReadFailedNotifier, bool>(
+      RelayDocumentReadFailedNotifier.new,
+    );
 
 final relayDocumentReadFailedProvider =
     NotifierProvider<RelayDocumentReadFailedNotifier, bool>(

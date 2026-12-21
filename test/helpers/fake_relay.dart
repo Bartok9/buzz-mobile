@@ -81,6 +81,9 @@ class FakeRelay {
   int documentStatus = 200;
   int documentReads = 0;
 
+  /// More of the NIP-11 document, such as the extensions it offers.
+  Map<String, Object?> document = const {};
+
   /// The order the relay received each event in, for [readerGroups].
   final _receivedAt = <String, int>{};
   var _receipts = 0;
@@ -107,7 +110,13 @@ class FakeRelay {
       <({bool Function(Map<String, dynamic>) match, String message})>[];
   final _stalls = <({bool Function(Map<String, dynamic>) match, int after})>[];
   final _queryFailures =
-      <({bool Function(Map<String, dynamic>) match, String body})>[];
+      <
+        ({
+          bool Function(Map<String, dynamic>) match,
+          String body,
+          Future<void>? after,
+        })
+      >[];
   Completer<void>? _okHold;
   Completer<void>? _echoHold;
   Completer<void>? _reqHold;
@@ -204,11 +213,12 @@ class FakeRelay {
   }
 
   /// Fails the next HTTP query with a filter [match] accepts, answering 503
-  /// with [body].
+  /// with [body], once [after] completes when given.
   void failQuery(
     bool Function(Map<String, dynamic> filter) match, {
     String body = 'unavailable',
-  }) => _queryFailures.add((match: match, body: body));
+    Future<void>? after,
+  }) => _queryFailures.add((match: match, body: body, after: after));
 
   void seed(Iterable<NostrEvent> events) {
     events.forEach(_noteReceipt);
@@ -627,6 +637,7 @@ class FakeRelay {
       return http.Response(
         jsonEncode({
           'read_state_snapshot': {'version': 1, 'community_id': community},
+          ...document,
         }),
         200,
       );
@@ -652,7 +663,9 @@ class FakeRelay {
     }
     final failure = _queryFailures.indexWhere((f) => filters.any(f.match));
     if (failure >= 0) {
-      return http.Response(_queryFailures.removeAt(failure).body, 503);
+      final (:body, :after, match: _) = _queryFailures.removeAt(failure);
+      if (after != null) await after;
+      return http.Response(body, 503);
     }
     if (filters.length == 1 && filters.single['read_state_snapshot'] == 1) {
       // Recorded, not `expect`ed: this runs inside a `pump`, where the test

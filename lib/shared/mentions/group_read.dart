@@ -67,6 +67,9 @@ final groupReadStatusProvider = Provider<GroupReadStatus>((ref) {
         : GroupReadStatus.pending;
   }
   if (!_inPlay(reader)) return GroupReadStatus.settled;
+  // The document it came from is gone since: failed until a read of it
+  // answers, its rows still on show.
+  if (ref.watch(relayDocumentLostProvider)) return GroupReadStatus.failed;
   final rows = ref.watch(readerMentionRowsProvider);
   // A failed read is failed until one succeeds, the rows it kept on show,
   // as a failed refresh of Activity's own sources leaves it incomplete.
@@ -113,7 +116,8 @@ bool _marksMayReachPast(
 /// is none (its read failed, or has not answered), and the rows. As a pull
 /// to refresh or Retry asks; nothing waits on it.
 void refreshGroupRead(WidgetRef ref) {
-  if (ref.read(relayDocumentProvider) == null) {
+  if (ref.read(relayDocumentProvider) == null ||
+      ref.read(relayDocumentLostProvider)) {
     unawaited(
       ref.read(verifiedProfilesProvider.notifier).refreshRelayDocument(),
     );
@@ -135,6 +139,9 @@ class ReaderMentionRowsNotifier extends Notifier<ReaderMentionRows> {
   Future<void>? _readInFlight;
   int? _readGeneration;
   bool _readQueued = false;
+
+  /// A failed read was not reported, for the read queued behind it.
+  bool _failureDeferred = false;
 
   @override
   ReaderMentionRows build() {
@@ -197,6 +204,7 @@ class ReaderMentionRowsNotifier extends Notifier<ReaderMentionRows> {
 
   void _stop() {
     _generation++;
+    _failureDeferred = false;
     _active = null;
     _unsubscribe?.call();
     _unsubscribe = null;
@@ -303,14 +311,21 @@ class ReaderMentionRowsNotifier extends Notifier<ReaderMentionRows> {
       }
     } catch (error) {
       debugPrint('[ReaderMentions] history read failed: $error');
-      // A read queued behind this one decides: until it answers, the
-      // status stays as it was (pending on a first read).
-      if (generation == _generation && !_readQueued && !state.failed) {
+      if (generation != _generation) return;
+      // One read queued behind a failed one decides: until it answers, the
+      // status stays as it was (pending on a first read). A second failure
+      // in a row is reported, however many reads are queued.
+      if (_readQueued && !_failureDeferred) {
+        _failureDeferred = true;
+        return;
+      }
+      if (!state.failed) {
         state = (rows: state.rows, loaded: state.loaded, failed: true);
       }
       return;
     }
     if (generation != _generation) return;
+    _failureDeferred = false;
     final me = myPk.toLowerCase();
     final next = [
       for (final event in rows.take(_limit))
