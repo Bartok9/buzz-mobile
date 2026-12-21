@@ -17,6 +17,7 @@ import '../../shared/home/home_feed_snapshot_storage.dart';
 import '../../shared/read_state/read_state_provider.dart';
 import '../../shared/relay/relay.dart';
 import '../activity/activity_provider.dart';
+import '../activity/activity_reader_mentions.dart';
 import '../../shared/activity/feed_item.dart';
 import '../activity/inbox_item.dart';
 import '../channels/unread_badge/unread_badge_provider.dart';
@@ -528,7 +529,9 @@ final catchUpIncompleteProvider = Provider<bool>((ref) {
   return ref.watch(unreadHistoryIncompleteProvider) ||
       ref.watch(channelsProvider).hasError ||
       activity.hasError ||
-      (!activity.isLoading && activity.value?.complete == false);
+      (!activity.isLoading && activity.value?.complete == false) ||
+      // The relay's mention rows count as one of Activity's sources.
+      ref.watch(readerMentionRowsProvider.select((pair) => pair.failed));
 });
 
 final catchUpCountReadyProvider = Provider<bool>((ref) {

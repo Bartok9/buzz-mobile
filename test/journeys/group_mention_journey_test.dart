@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math' show max;
 
 import 'package:buzz/app.dart';
+import 'package:buzz/features/home/catch_up_feed.dart';
 import 'package:buzz/features/activity/activity_provider.dart';
 import 'package:clock/clock.dart' as fake;
 import 'package:buzz/features/channels/mentions/mentionable_groups_provider.dart';
@@ -2409,6 +2410,60 @@ void main() {
       '@eng missed group': 'mention',
       'missed direct': 'mention',
     });
+    await app.quit();
+  });
+
+  // A failed read of the relay's mention rows leaves Activity incomplete, as
+  // a failed source of its own does: with nothing to show it offers Retry,
+  // not an empty inbox, and Home does not call it all caught up. Once a read
+  // has loaded, a later failure keeps its rows on show.
+  testWidgets('a failed read of the relay’s mention rows leaves Activity '
+      'incomplete, and keeps the rows a read loaded', (tester) async {
+    final avery = nostr.Keys.generate();
+    const launch = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    final app = await startWithReaderGroups(
+      tester,
+      beforeLaunch: (app) => app.relay
+        ..failQuery(markedFilter)
+        ..refuseReq(markedFilter, 'restricted: not now'),
+    );
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(App)),
+      listen: false,
+    );
+    await app.openTab('Activity');
+    await app.tapText('All Activity');
+    await app.settle();
+    // Activity's own sources loaded, with nothing.
+    expect(container.read(activityProvider).value?.complete, isTrue);
+    expect(app.sees('Failed to load activity'), isTrue);
+    expect(app.sees('No activity yet'), isFalse);
+    expect(container.read(catchUpIncompleteProvider), isTrue);
+
+    // A read that loads shows the group mention, and the state is whole.
+    final clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    app.relay.seed([
+      _groupMention(app.relay, launch, 'loaded group', avery, clock - 60),
+    ]);
+    await tester
+        .widget<RefreshIndicator>(find.byType(RefreshIndicator).first)
+        .onRefresh();
+    await app.settle();
+    expect(inboxRows(tester)['@eng loaded group'], 'mention');
+    expect(container.read(catchUpIncompleteProvider), isFalse);
+
+    // A later read fails: its rows stay on show, and the read is incomplete
+    // again until one loads, as for Activity's own sources.
+    app.relay
+      ..failQuery(markedFilter)
+      ..refuseReq(markedFilter, 'restricted: not now');
+    await tester
+        .widget<RefreshIndicator>(find.byType(RefreshIndicator).first)
+        .onRefresh();
+    await app.settle();
+    expect(inboxRows(tester)['@eng loaded group'], 'mention');
+    expect(app.sees('Failed to load activity'), isFalse);
+    expect(container.read(catchUpIncompleteProvider), isTrue);
     await app.quit();
   });
 

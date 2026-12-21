@@ -1139,7 +1139,7 @@ final inboxItemsProvider = Provider<List<InboxItem>>((ref) {
     // The relay's mention rows join it first, under the same filters.
     for (final item in withReaderMentions(
       feed?.all ?? const <FeedItem>[],
-      ref.watch(readerMentionRowsProvider),
+      ref.watch(readerMentionRowsProvider.select((pair) => pair.rows)),
     ))
       if (!quieted(item) &&
           !channelsNotifier.isUnreadDeleted(item.id, channelId: item.channelId))

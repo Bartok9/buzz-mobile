@@ -223,6 +223,10 @@ class ActivityPage extends HookConsumerWidget {
 
     // The current read, whose `complete` says whether a source failed.
     final feed = feedAsync.asData?.value;
+    // The relay's mention rows count as one of its sources.
+    final mentionRowsFailed = ref.watch(
+      readerMentionRowsProvider.select((pair) => pair.failed),
+    );
 
     final channels = channelsAsync.asData?.value ?? const <Channel>[];
     final channelById = {for (final c in channels) c.id: c};
@@ -763,7 +767,7 @@ class ActivityPage extends HookConsumerWidget {
       );
     } else if (allItems.isEmpty &&
         visibleItems.isEmpty &&
-        (feedAsync.hasError || feed?.complete == false)) {
+        (feedAsync.hasError || feed?.complete == false || mentionRowsFailed)) {
       // A read that failed with nothing to show offers Retry, not an empty
       // inbox.
       bodySliver = _FillSurface(child: _ErrorView(onRetry: refresh));

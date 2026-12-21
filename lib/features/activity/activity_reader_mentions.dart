@@ -31,7 +31,12 @@ const _maxPages = 3;
 /// apart from Activity's own reads, which stay as on main. The rows are the
 /// last read that succeeded: a failed read keeps them, and a live mention
 /// reads them again. Empty without the descriptor, which sends nothing.
-class ReaderMentionRowsNotifier extends Notifier<List<FeedItem>> {
+/// The relay's mention rows, and whether the last read of them failed: as a
+/// source of Activity's that failed, it keeps the rows it showed and leaves
+/// the feed incomplete until a read succeeds.
+typedef ReaderMentionRows = ({List<FeedItem> rows, bool failed});
+
+class ReaderMentionRowsNotifier extends Notifier<ReaderMentionRows> {
   void Function()? _unsubscribe;
   Timer? _reread;
 
@@ -47,14 +52,14 @@ class ReaderMentionRowsNotifier extends Notifier<List<FeedItem>> {
   bool _readQueued = false;
 
   @override
-  List<FeedItem> build() {
+  ReaderMentionRows build() {
     ref.watch(relayConfigProvider.select((config) => config.baseUrl));
     final myPk = ref.watch(myPubkeyProvider);
     final reader = ref.watch(readerGroupMentionsProvider);
     _stop();
     final generation = _generation;
     ref.onDispose(_stop);
-    if (myPk == null || reader == null) return const [];
+    if (myPk == null || reader == null) return (rows: const [], failed: false);
     // Each connection subscribes and reads afresh; the rows read last stay
     // through a disconnect.
     void start() {
@@ -75,7 +80,7 @@ class ReaderMentionRowsNotifier extends Notifier<List<FeedItem>> {
         if (generation == _generation) start();
       });
     }
-    return const [];
+    return (rows: const [], failed: false);
   }
 
   /// Reads the rows again, as a pull to refresh asks. Nothing waits on it.
@@ -190,6 +195,9 @@ class ReaderMentionRowsNotifier extends Notifier<List<FeedItem>> {
       }
     } catch (error) {
       debugPrint('[ReaderMentions] history read failed: $error');
+      if (generation == _generation && !state.failed) {
+        state = (rows: state.rows, failed: true);
+      }
       return;
     }
     if (generation != _generation) return;
@@ -209,11 +217,12 @@ class ReaderMentionRowsNotifier extends Notifier<List<FeedItem>> {
             category: 'mention',
           ),
     ];
-    if (!listEquals(
-      [for (final r in state) r.id],
-      [for (final r in next) r.id],
-    )) {
-      state = next;
+    if (state.failed ||
+        !listEquals(
+          [for (final r in state.rows) r.id],
+          [for (final r in next) r.id],
+        )) {
+      state = (rows: next, failed: false);
     }
   }
 
@@ -224,7 +233,7 @@ class ReaderMentionRowsNotifier extends Notifier<List<FeedItem>> {
 }
 
 final readerMentionRowsProvider =
-    NotifierProvider<ReaderMentionRowsNotifier, List<FeedItem>>(
+    NotifierProvider<ReaderMentionRowsNotifier, ReaderMentionRows>(
       ReaderMentionRowsNotifier.new,
     );
 
