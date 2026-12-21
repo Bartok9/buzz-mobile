@@ -34,25 +34,34 @@ const _maxPages = 3;
 class ReaderMentionRowsNotifier extends Notifier<List<FeedItem>> {
   void Function()? _unsubscribe;
   Timer? _reread;
+
+  /// Changes with each relay, viewer and connection: what an older one
+  /// started (a read, a live callback) is dropped.
   int _generation = 0;
+  ({String myPk, ReaderGroupMentions reader})? _active;
+
+  // One read at a time, and one more queued behind it, as Activity's own
+  // refresh is: only a newer read replaces the rows.
+  Future<void>? _readInFlight;
+  int? _readGeneration;
+  bool _readQueued = false;
 
   @override
   List<FeedItem> build() {
     ref.watch(relayConfigProvider.select((config) => config.baseUrl));
     final myPk = ref.watch(myPubkeyProvider);
     final reader = ref.watch(readerGroupMentionsProvider);
-    final generation = ++_generation;
-    ref.onDispose(() {
-      _generation++;
-      _stop();
-    });
+    _stop();
+    final generation = _generation;
+    ref.onDispose(_stop);
     if (myPk == null || reader == null) return const [];
     // Each connection subscribes and reads afresh; the rows read last stay
     // through a disconnect.
     void start() {
       _stop();
-      unawaited(_subscribe(generation, myPk, reader));
-      unawaited(_read(generation, myPk, reader));
+      _active = (myPk: myPk, reader: reader);
+      unawaited(_subscribe(_generation, myPk, reader));
+      unawaited(_queueRead(_generation));
     }
 
     ref.listen(
@@ -69,11 +78,43 @@ class ReaderMentionRowsNotifier extends Notifier<List<FeedItem>> {
     return const [];
   }
 
+  /// Reads the rows again, as a pull to refresh asks. Nothing waits on it.
+  Future<void> refresh() =>
+      _active == null ? Future.value() : _queueRead(_generation);
+
   void _stop() {
+    _generation++;
+    _active = null;
     _unsubscribe?.call();
     _unsubscribe = null;
     _reread?.cancel();
     _reread = null;
+  }
+
+  Future<void> _queueRead(int generation) {
+    if (generation != _generation) return Future.value();
+    _readQueued = true;
+    final inFlight = _readInFlight;
+    if (_readGeneration == generation && inFlight != null) return inFlight;
+    _readGeneration = generation;
+    return _readInFlight = _drainReads(generation);
+  }
+
+  Future<void> _drainReads(int generation) async {
+    try {
+      do {
+        _readQueued = false;
+        final active = _active;
+        if (active == null) return;
+        await _read(generation, active.myPk, active.reader);
+      } while (_readQueued && generation == _generation);
+    } finally {
+      if (_readGeneration == generation) {
+        _readInFlight = null;
+        _readGeneration = null;
+        _readQueued = false;
+      }
+    }
   }
 
   /// The live REQ, alone as NIP-LM requires. A mention reads the rows again,
@@ -98,7 +139,7 @@ class ReaderMentionRowsNotifier extends Notifier<List<FeedItem>> {
             _reread?.cancel();
             _reread = Timer(
               const Duration(milliseconds: 50),
-              () => unawaited(_read(generation, myPk, reader)),
+              () => unawaited(_queueRead(generation)),
             );
           });
       if (generation != _generation) {

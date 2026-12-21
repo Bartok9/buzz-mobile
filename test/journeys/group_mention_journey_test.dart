@@ -2313,6 +2313,105 @@ void main() {
     await app.quit();
   });
 
+  Future<AppJourney> startWithReaderGroups(
+    WidgetTester tester, {
+    void Function(AppJourney app)? beforeLaunch,
+  }) => AppJourney.start(
+    tester,
+    channels: {_general: 'general'},
+    overrides: [
+      relayDocumentOverride(
+        () => Future.value(
+          RelayInformation(
+            self: nostr.Keys.generate().public,
+            extensions: const {'buzz-mentionable-groups', 'buzz-live-mentions'},
+            readerGroupMentions: readerGroupMentions,
+          ),
+        ),
+      ),
+    ],
+    beforeLaunch: (app) {
+      app.relay.readerGroups.add(_eng);
+      beforeLaunch?.call(app);
+    },
+  );
+
+  Map<String, String> inboxRows(WidgetTester tester) => {
+    for (final row in ProviderScope.containerOf(
+      tester.element(find.byType(App)),
+      listen: false,
+    ).read(inboxItemsProvider))
+      for (final item in row.groupItems) item.content: item.category,
+  };
+
+  bool markedFilter(Map<String, dynamic> f) =>
+      (f['#t'] as List?)?.contains('buzz:mentions') == true;
+
+  // Reads of the relay's mention rows run one at a time, a newer one queued
+  // behind: an older answer that arrives late never undoes a newer one.
+  testWidgets('a late first read of the relay’s mention rows does not undo '
+      'the read a live mention made', (tester) async {
+    final avery = nostr.Keys.generate();
+    const launch = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    late Completer<void> held;
+    final app = await startWithReaderGroups(
+      tester,
+      beforeLaunch: (app) => held = app.relay.delayQuery(markedFilter),
+    );
+    await app.settle(const Duration(seconds: 1));
+    final at = max(
+      DateTime.now().millisecondsSinceEpoch ~/ 1000,
+      fake.clock.now().millisecondsSinceEpoch ~/ 1000,
+    );
+    app.relay.deliver(_groupMention(app.relay, launch, 'live one', avery, at));
+    await app.settle(const Duration(seconds: 1));
+    held.complete();
+    await app.settle();
+    expect(inboxRows(tester)['@eng live one'], 'mention');
+    await app.quit();
+  });
+
+  // The Activity page's pull to refresh reads the relay's mention rows again
+  // too, so a first read that failed is made good without a live mention.
+  testWidgets('a pull to refresh reads the relay’s mention rows again', (
+    tester,
+  ) async {
+    final avery = nostr.Keys.generate();
+    const launch = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    final app = await startWithReaderGroups(
+      tester,
+      beforeLaunch: (app) => app.relay
+        ..failQuery(markedFilter)
+        ..refuseReq(markedFilter, 'restricted: not now'),
+    );
+    await app.openTab('Activity');
+    await app.tapText('All Activity');
+    await app.settle();
+    final clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    app.relay.seed([
+      _groupMention(app.relay, launch, 'missed group', avery, clock - 60),
+      app.relay.sign(
+        kind: EventKind.streamMessage,
+        content: 'missed direct',
+        createdAt: clock - 59,
+        author: avery,
+        tags: [
+          ['h', launch],
+          ['p', app.relay.pubkey],
+        ],
+      ),
+    ]);
+    await tester
+        .widget<RefreshIndicator>(find.byType(RefreshIndicator).first)
+        .onRefresh();
+    await app.settle();
+    expect(inboxRows(tester), {
+      '@eng missed group': 'mention',
+      'missed direct': 'mention',
+    });
+    await app.quit();
+  });
+
   // A failed read of the community's groups is said in the picker, with a
   // Retry, rather than shown as a community with no groups.
   testWidgets('the picker says the groups could not be read, and Retry reads '

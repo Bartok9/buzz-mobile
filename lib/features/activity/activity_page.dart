@@ -62,6 +62,7 @@ import '../../shared/read_state/read_state_provider.dart';
 import '../../shared/profile/user_cache_provider.dart';
 import '../../shared/profile/user_profile.dart';
 import 'activity_provider.dart';
+import 'activity_reader_mentions.dart';
 import '../../shared/drafts/compose_drafts_provider.dart';
 import 'dm_resurface.dart';
 import '../../shared/activity/feed_item.dart';
@@ -725,6 +726,8 @@ class ActivityPage extends HookConsumerWidget {
     }
 
     Future<void> refresh() async {
+      // The relay's mention rows too, on their own: nothing waits on them.
+      unawaited(ref.read(readerMentionRowsProvider.notifier).refresh());
       await Future.wait([
         ref.read(activityProvider.notifier).refresh(),
         ref.read(remindersProvider.notifier).refresh(),
