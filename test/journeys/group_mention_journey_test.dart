@@ -8,6 +8,7 @@ import 'package:buzz/features/channels/text_outbox_provider.dart';
 import 'package:buzz/shared/outbox/text_outbox_store.dart';
 import 'package:buzz/features/home/catch_up_feed.dart';
 import 'package:buzz/features/activity/activity_provider.dart';
+import 'package:buzz/features/activity/activity_reader_mentions.dart';
 import 'package:clock/clock.dart' as fake;
 import 'package:buzz/features/channels/mentions/mentionable_groups_provider.dart';
 import 'package:buzz/shared/relay/relay.dart';
@@ -2692,6 +2693,58 @@ void main() {
               ((f['authors'] as List?)?.contains(key) ?? false),
         );
     expect(asksFor(helper.public), isTrue);
+    await app.quit();
+  });
+
+  // A relay whose mentions filter takes none of Activity's mention kinds adds
+  // nothing: the source is settled at once, asks nothing, and Activity
+  // reaches its ordinary empty state.
+  testWidgets('a mentions filter with none of Activity’s kinds is settled and '
+      'asks nothing', (tester) async {
+    final app = await AppJourney.start(
+      tester,
+      channels: {_general: 'general'},
+      overrides: [
+        relayDocumentOverride(
+          () => Future.value(
+            RelayInformation(
+              self: nostr.Keys.generate().public,
+              extensions: const {
+                'buzz-mentionable-groups',
+                'buzz-live-mentions',
+              },
+              readerGroupMentions: ReaderGroupMentions.fromJson({
+                ...readerGroupsDescriptor,
+                'kinds': [40003],
+                'reader_groups': {
+                  ...readerGroupsDescriptor['reader_groups']! as Map,
+                  'kinds': [40003],
+                },
+              }),
+            ),
+          ),
+        ),
+      ],
+    );
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(App)),
+      listen: false,
+    );
+    await app.openTab('Activity');
+    await app.tapText('All Activity');
+    await app.settle();
+    final rows = container.read(readerMentionRowsProvider);
+    expect(rows.pending, isFalse);
+    expect(rows.failed, isFalse);
+    expect(app.sees('No activity yet'), isTrue);
+    expect(container.read(catchUpCountReadyProvider), isTrue);
+    expect(
+      [
+        for (final query in app.relay.queries) ...query,
+        for (final req in app.relay.reqs) ...req.skip(2).whereType<Map>(),
+      ].where((f) => (f['#t'] as List?)?.contains('buzz:mentions') ?? false),
+      isEmpty,
+    );
     await app.quit();
   });
 

@@ -70,7 +70,11 @@ class ReaderMentionRowsNotifier extends Notifier<ReaderMentionRows> {
     _stop();
     final generation = _generation;
     ref.onDispose(_stop);
-    if (myPk == null || reader == null) {
+    // A relay that takes none of Activity's mention kinds has nothing to
+    // add: an inactive, settled source, which reads and follows nothing.
+    if (myPk == null ||
+        reader == null ||
+        !_mentionKinds.any(reader.kinds.contains)) {
       return (rows: const [], pending: false, failed: false);
     }
     // Each connection subscribes and reads afresh; the rows read last stay
