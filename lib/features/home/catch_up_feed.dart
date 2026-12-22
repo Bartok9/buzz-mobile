@@ -560,9 +560,7 @@ final catchUpCountProvider = Provider<int?>((ref) {
   if (ref.watch(myPubkeyProvider) == null) return null;
   final cached = ref.watch(homeCachedFeedProvider);
   if (cached != null) return cached.length;
-  // Saved group cards shown beside the live ones count too.
-  return ref.watch(_attentionInventoryProvider).count +
-      ref.watch(homeSavedGroupCardCountProvider);
+  return ref.watch(_attentionInventoryProvider).count;
 });
 
 // Reconnect refreshes retain AsyncData. A relay change reloads the

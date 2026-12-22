@@ -3441,75 +3441,138 @@ void main() {
 
   // A failed read of the community's groups is said in the picker, with a
   // Retry, rather than shown as a community with no groups.
-  testWidgets('the picker says the groups could not be read, and Retry reads '
-      'them again', (tester) async {
-    void Function()? stopRefusing;
-    final relayKeys = nostr.Keys.generate();
-    final app = await AppJourney.start(
+  // With [lookup], a send's read of one group lands in between, and the
+  // picker still says the community's list could not be read.
+  // With [withdrawn], the relay's document is read again without
+  // mentionable groups: no list, so no failure to say.
+  for (final (lookup, withdrawn) in [
+    (false, false),
+    (true, false),
+    (false, true),
+  ]) {
+    testWidgets('the picker says the groups could not be read, and Retry reads '
+        'them again${lookup ? ', after a send reads one group' : ''}'
+        '${withdrawn ? ', until the relay stops offering groups' : ''}', (
       tester,
-      channels: {_general: 'general'},
-      overrides: [
-        relayDocumentOverride(
-          () => Future.value(
-            RelayInformation(
-              self: relayKeys.public,
-              extensions: const {'buzz-mentionable-groups'},
+    ) async {
+      void Function()? stopRefusing;
+      final relayKeys = nostr.Keys.generate();
+      final app = await AppJourney.start(
+        tester,
+        channels: {_general: 'general'},
+        overrides: [
+          // Withdrawn, the relay's own document, read again on reconnect.
+          if (!withdrawn)
+            relayDocumentOverride(
+              () => Future.value(
+                RelayInformation(
+                  self: relayKeys.public,
+                  extensions: const {'buzz-mentionable-groups'},
+                ),
+              ),
             ),
-          ),
+        ],
+        beforeLaunch: (app) {
+          if (withdrawn) {
+            app.relay.document = {
+              'self': relayKeys.public,
+              'supported_extensions': ['buzz-mentionable-groups'],
+            };
+          }
+          app.relay.seed([
+            app.relay.sign(
+              kind: 39000,
+              author: relayKeys,
+              tags: [
+                ['d', _eng],
+                ['name', 'eng'],
+                ['t', 'group'],
+                ['t', 'mentionable'],
+                ['handle', 'eng'],
+                ['mentionable'],
+              ],
+            ),
+          ]);
+          app.teammatePosts(_general, 'morning', offline: true);
+          stopRefusing = app.relay.refuseReqs(
+            (filter) =>
+                (filter['kinds'] as List?)?.contains(39000) == true &&
+                (filter['#t'] as List?)?.contains('mentionable') == true &&
+                filter['#d'] == null,
+            'restricted: not now',
+          );
+        },
+      );
+      await app.settle(const Duration(seconds: 12));
+      await app.openTab('Messages');
+      await app.tapText('general');
+      await tester.tap(find.text('Message'));
+      await app.settle(const Duration(seconds: 2));
+      await tester.enterText(find.byType(TextField), '@en');
+      await app.settle(const Duration(seconds: 1));
+      final popover = find.byKey(const ValueKey('mention-suggestions-popover'));
+      expect(
+        find.descendant(
+          of: popover,
+          matching: find.text('Could not load groups.'),
         ),
-      ],
-      beforeLaunch: (app) {
-        app.relay.seed([
-          app.relay.sign(
-            kind: 39000,
-            author: relayKeys,
-            tags: [
-              ['d', _eng],
-              ['name', 'eng'],
-              ['t', 'group'],
-              ['t', 'mentionable'],
-              ['handle', 'eng'],
-              ['mentionable'],
-            ],
-          ),
-        ]);
-        app.teammatePosts(_general, 'morning', offline: true);
-        stopRefusing = app.relay.refuseReqs(
-          (filter) =>
-              (filter['kinds'] as List?)?.contains(39000) == true &&
-              (filter['#t'] as List?)?.contains('mentionable') == true &&
-              filter['#d'] == null,
-          'restricted: not now',
+        findsOneWidget,
+      );
+      if (withdrawn) {
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(App)),
+          listen: false,
         );
-      },
-    );
-    await app.settle(const Duration(seconds: 12));
-    await app.openTab('Messages');
-    await app.tapText('general');
-    await tester.tap(find.text('Message'));
-    await app.settle(const Duration(seconds: 2));
-    await tester.enterText(find.byType(TextField), '@en');
-    await app.settle(const Duration(seconds: 1));
-    final popover = find.byKey(const ValueKey('mention-suggestions-popover'));
-    expect(
-      find.descendant(
-        of: popover,
-        matching: find.text('Could not load groups.'),
-      ),
-      findsOneWidget,
-    );
-    stopRefusing!();
-    await tester.tap(
-      find.descendant(of: popover, matching: find.text('Retry')),
-    );
-    await app.settle(const Duration(seconds: 2));
-    expect(
-      find.descendant(of: popover, matching: find.text('eng')),
-      findsOneWidget,
-    );
-    expect(app.sees('Could not load groups.'), isFalse);
-    await app.quit();
-  });
+        app.relay
+          ..document = {'self': relayKeys.public}
+          ..drop();
+        await app.settle();
+        await tester.enterText(find.byType(TextField), '@e');
+        await app.settle(const Duration(seconds: 1));
+        await tester.enterText(find.byType(TextField), '@en');
+        await app.settle(const Duration(seconds: 1));
+        expect(container.read(mentionableGroupsEnabledProvider), isFalse);
+        expect(container.read(mentionableGroupsFailedProvider), isFalse);
+        expect(app.sees('Could not load groups.'), isFalse);
+        stopRefusing!();
+        await app.quit();
+        return;
+      }
+      if (lookup) {
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(App)),
+          listen: false,
+        );
+        expect(await readNamedGroups(container.read, {_eng}), {_eng: true});
+        await tester.pump();
+        // The send's lookup replaced none of the failure: the list is
+        // still incomplete.
+        expect(container.read(mentionableGroupsFailedProvider), isTrue);
+        expect(
+          find.descendant(
+            of: popover,
+            matching: find.text('Could not load groups.'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: popover, matching: find.text('Retry')),
+          findsOneWidget,
+        );
+      }
+      stopRefusing!();
+      await tester.tap(
+        find.descendant(of: popover, matching: find.text('Retry')),
+      );
+      await app.settle(const Duration(seconds: 2));
+      expect(
+        find.descendant(of: popover, matching: find.text('eng')),
+        findsOneWidget,
+      );
+      expect(app.sees('Could not load groups.'), isFalse);
+      await app.quit();
+    });
+  }
 }
 
 /// A message from [author] in [channel] that names only eng.

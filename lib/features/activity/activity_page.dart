@@ -369,12 +369,16 @@ class ActivityPage extends HookConsumerWidget {
           (rootId == null ||
               (isThreadReply(e.tags) &&
                   threadReferenceOf(e.tags).rootId == rootId));
-      // The current inbox and marks, not the build's: a menu can outlive
-      // them, and the watermark must stop short of what arrived meanwhile.
+      // The current list and marks, read at the tap: a menu can outlive the
+      // build, and the watermark stops short of what arrived meanwhile.
+      final loadedNow = loadedFor.value == ref.read(relayConfigProvider);
       final current = ref.read(
-        hasLoaded ? inboxItemsProvider : observedInboxItemsProvider,
+        loadedNow ? inboxItemsProvider : observedInboxItemsProvider,
       );
       final reads = ref.read(readStateProvider);
+      bool unseen(FeedItem e) =>
+          !shown.containsKey(e.id) &&
+          !isInboxEventRead(e, markerOf: reads.effectiveTimestamp);
       final events = {
         for (final e in [
           ...current.expand((i) => i.groupItems),
@@ -384,12 +388,19 @@ class ActivityPage extends HookConsumerWidget {
       }.values.toList()..sort((a, b) => a.createdAt.compareTo(b.createdAt));
       int? cap;
       for (final e in events) {
-        if (!shown.containsKey(e.id) &&
-            !isInboxEventRead(e, markerOf: reads.effectiveTimestamp)) {
-          cap = e.createdAt - 1;
+        if (unseen(e)) {
+          // Never past where the scan had got to (ties included).
+          if (cap == null || cap >= e.createdAt) cap = e.createdAt - 1;
           break;
         }
         cap = e.createdAt;
+      }
+      // One the menu's list held that has since dropped out of the current
+      // list, still unread, only lowers the watermark.
+      for (final e in allItems.expand((i) => i.groupItems)) {
+        if (cap != null && e.createdAt <= cap && inContext(e) && unseen(e)) {
+          cap = e.createdAt - 1;
+        }
       }
       // With no shown event in context, the row holds only replies read by
       // their own marks, and no watermark is due.

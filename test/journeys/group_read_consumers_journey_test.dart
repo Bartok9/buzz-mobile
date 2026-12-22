@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math' show max;
 
 import 'package:buzz/app.dart';
+import 'package:buzz/features/activity/activity_provider.dart';
 import 'package:buzz/features/activity/inbox_read_state.dart';
 import 'package:buzz/features/channels/channels_provider.dart';
 import 'package:buzz/features/channels/open_conversation.dart';
@@ -23,6 +24,7 @@ import 'package:nostr/nostr.dart' as nostr;
 
 import '../helpers/relay_document.dart';
 import 'app_journey.dart';
+import 'quiet_agent_journey_support.dart';
 
 const _general = '11111111-1111-4111-8111-111111111111';
 const _eng = '22222222-2222-4222-8222-222222222222';
@@ -101,6 +103,13 @@ void main() {
     ('Home', 'saved card, failed read'),
     ('Home', 'saved card, disconnect'),
     ('Home', 'saved card, same thread'),
+    ('Home', 'saved card, thread opener'),
+    ('Home', 'saved card, older group reply'),
+    ('Activity', 'people filter marker'),
+    ('Activity', 'people filter marker, reversed'),
+    ('Activity', 'mention drops out'),
+    ('Activity', 'people filter, agent arrives'),
+    ('Activity', 'people filter, agent present'),
     ('Activity', 'filtered marker'),
   ]) {
     testWidgets('group read: $view, $scenario', (tester) async {
@@ -258,6 +267,33 @@ void main() {
         if (settle) await app.settle();
       }
 
+      bool readAt(NostrEvent e, String channel) => isInboxEventRead(
+        FeedItem(
+          id: e.id,
+          kind: e.kind,
+          pubkey: e.pubkey,
+          content: e.content,
+          createdAt: e.createdAt,
+          channelId: channel,
+          channelName: '',
+          tags: e.tags,
+          category: 'mention',
+        ),
+        markerOf: container().read(readStateProvider).effectiveTimestamp,
+      );
+
+      Future<void> chooseFilter(String label) async {
+        await tester.tap(find.byTooltip('Inbox options'));
+        await app.settle(const Duration(milliseconds: 500));
+        await tester.tap(find.text('Activity filters'));
+        await app.settle(const Duration(milliseconds: 500));
+        await tester.tap(find.byKey(ValueKey('activity-choice-$label')));
+        await app.settle(const Duration(milliseconds: 300));
+        final apply = find.byTooltip('Apply filters');
+        if (apply.evaluate().isNotEmpty) await tester.tap(apply);
+        await app.settle(const Duration(milliseconds: 500));
+      }
+
       Future<void> retry() async {
         if (view == 'Home') {
           app.relay.drop();
@@ -409,18 +445,17 @@ void main() {
             ],
           ];
           if (threaded) app.relay.deliver(root);
-          app.relay.deliver(
-            app.relay.sign(
-              kind: EventKind.streamMessage,
-              content: '@eng ship it',
-              createdAt: tick(),
-              author: avery,
-              tags: [
-                ...where(),
-                ['g', _eng],
-              ],
-            ),
+          final mention = app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: '@eng ship it',
+            createdAt: tick(),
+            author: avery,
+            tags: [
+              ...where(),
+              ['g', _eng],
+            ],
           );
+          app.relay.deliver(mention);
           await app.settle();
           expect(app.sees('ship it'), isTrue, reason: '${app.screen}');
           expect(saved.cards.values.expand((c) => c), isNotEmpty);
@@ -452,8 +487,8 @@ void main() {
               held!.complete();
               await app.settle();
             case 'saved card, same thread':
-              // A direct reply in the same thread: its live card, and the
-              // saved one, are the same thread, shown once.
+              // A direct reply with the same parent: its live card does not
+              // hold the saved group reply, so both show.
               app.relay.deliver(
                 app.relay.sign(
                   kind: EventKind.streamMessage,
@@ -470,20 +505,84 @@ void main() {
               expect(
                 container()
                     .read(homeVisibleFeedProvider)
-                    .where((card) => card.threadId == root.id),
-                hasLength(1),
+                    .where((card) => card.threadId == root.id)
+                    .map((card) => card.message),
+                containsAll(['@eng ship it', 'and you, please']),
               );
-              expect(container().read(catchUpCountProvider), 1);
           }
           if (!threaded) {
             expect(app.sees('ship it'), isTrue, reason: '${app.screen}');
-            expect(container().read(catchUpCountProvider), 1);
           }
           if (held != null && scenario != 'saved card, disconnect') {
             held.complete();
             await app.settle();
             expect(app.sees('ship it'), isTrue, reason: '${app.screen}');
           }
+        case 'saved card, thread opener' || 'saved card, older group reply':
+          // Opener: `@eng` O starts a thread, and a direct reply X follows.
+          // Older group reply: the phone's own opener, a group reply G, then
+          // a direct reply X. Saved with both, then relaunched with the group
+          // read held: the live card has X alone.
+          final opener = scenario == 'saved card, thread opener';
+          final root = app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: opener ? '@eng the opener' : 'my own opener',
+            createdAt: tick(),
+            author: opener ? avery : app.relay.keys,
+            tags: [
+              ['h', _general],
+              if (opener) ['g', _eng],
+            ],
+          );
+          List<List<String>> reply() => [
+            ['h', _general],
+            ['e', root.id, '', 'root'],
+            ['e', root.id, '', 'reply'],
+          ];
+          app.relay.deliver(root);
+          if (!opener) {
+            app.relay.deliver(
+              app.relay.sign(
+                kind: EventKind.streamMessage,
+                content: '@eng first look',
+                createdAt: tick(),
+                author: avery,
+                tags: [
+                  ...reply(),
+                  ['g', _eng],
+                ],
+              ),
+            );
+          }
+          app.relay.deliver(
+            app.relay.sign(
+              kind: EventKind.streamMessage,
+              content: 'and you, please',
+              createdAt: tick(),
+              author: avery,
+              tags: [
+                ...reply(),
+                ['p', app.relay.pubkey],
+              ],
+            ),
+          );
+          await app.settle();
+          expect(saved.cards.values.expand((c) => c), isNotEmpty);
+          await app.quit();
+          final held = app.relay.delayQuery(_marked);
+          await app.launch();
+          final feed = container().read(homeVisibleFeedProvider);
+          final ids = [for (final card in feed) card.id];
+          expect(ids.toSet(), hasLength(ids.length), reason: '$ids');
+          if (opener) {
+            // One live card and one saved, apart.
+            expect(feed, hasLength(2), reason: '$ids');
+            expect(ids.where((id) => id.startsWith('saved:')), hasLength(1));
+          } else {
+            expect(app.sees('first look'), isTrue, reason: '${app.screen}');
+          }
+          held.complete();
+          await app.settle();
         case 'queued first read':
           // A first read that succeeds with another queued behind it stays
           // pending until that one answers.
@@ -517,6 +616,262 @@ void main() {
           second.complete();
           await app.settle();
           expectShows('settled');
+        case 'people filter marker' || 'people filter marker, reversed':
+          // People filter, a channel the phone is not in: an agent's group
+          // mention, hidden, and a person's direct mention. While Mark as
+          // read is open on the person's, the agent's drops out of the
+          // current inbox. Older (t, the person's at t+50), it still caps
+          // the mark; newer (t+10, the person's at t), the mark stops at the
+          // person's, and a late mention at t+5 arrives unread.
+          final reversed = scenario.endsWith('reversed');
+          final owner = nostr.Keys.generate();
+          final agent = nostr.Keys.generate();
+          app.relay.seed([agentProfile(app, agent, 'Scout', owner: owner)]);
+          await open();
+          final base = tick();
+          clock += 60;
+          final hidden = app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: '@eng from the agent',
+            createdAt: reversed ? base + 10 : base,
+            author: agent,
+            tags: [
+              ['h', _elsewhere],
+              ['g', _eng],
+            ],
+          );
+          final direct = app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: 'mention from a person',
+            createdAt: reversed ? base : base + 50,
+            author: avery,
+            tags: [
+              ['h', _elsewhere],
+              ['p', app.relay.pubkey],
+            ],
+          );
+          for (final e in reversed ? [direct, hidden] : [hidden, direct]) {
+            app.relay.deliver(e);
+            await app.settle(const Duration(seconds: 1));
+          }
+          await app.settle();
+          await chooseFilter('People');
+          await tester.longPress(
+            find
+                .ancestor(
+                  of: find.byKey(ValueKey('inbox-row-${direct.id}')),
+                  matching: find.byWidgetPredicate(
+                    (widget) => widget is InboxReadSwipe && !widget.isRead,
+                  ),
+                )
+                .first,
+          );
+          await app.settle(const Duration(milliseconds: 500));
+          // The phone leaves eng, and a later mention reads the rows again
+          // without the agent's.
+          app.relay.readerGroups.remove(_eng);
+          app.relay.deliver(
+            app.relay.sign(
+              kind: EventKind.streamMessage,
+              content: 'elsewhere again',
+              createdAt: tick(),
+              author: avery,
+              tags: [
+                ['h', _general],
+                ['p', app.relay.pubkey],
+              ],
+            ),
+          );
+          await app.settle(const Duration(seconds: 1));
+          expect(
+            container()
+                .read(inboxItemsProvider)
+                .expand((row) => row.groupItems)
+                .map((e) => e.id),
+            isNot(contains(hidden.id)),
+          );
+          await tester.tap(find.text('Mark as read'));
+          await app.settle(const Duration(seconds: 1));
+          expect(
+            isInboxEventRead(
+              FeedItem(
+                id: hidden.id,
+                kind: hidden.kind,
+                pubkey: hidden.pubkey,
+                content: hidden.content,
+                createdAt: hidden.createdAt,
+                channelId: _elsewhere,
+                channelName: '',
+                tags: hidden.tags,
+                category: 'mention',
+              ),
+              markerOf: container().read(readStateProvider).effectiveTimestamp,
+            ),
+            isFalse,
+          );
+          if (reversed) {
+            final late = app.relay.sign(
+              kind: EventKind.streamMessage,
+              content: 'late mention',
+              createdAt: base + 5,
+              author: avery,
+              tags: [
+                ['h', _elsewhere],
+                ['p', app.relay.pubkey],
+              ],
+            );
+            app.relay.deliver(late);
+            await app.settle(const Duration(seconds: 1));
+            expect(readAt(late, _elsewhere), isFalse);
+          }
+        case 'people filter, agent arrives' || 'people filter, agent present':
+          // People filter, a channel the phone is not in: a person's direct
+          // mention (t), and an agent's group mention (t+10), hidden, that
+          // arrives while Mark as read is open on the person's, or was
+          // there before. Either way the mark stops at t, and a late
+          // mention at t+5 arrives unread (main reaches t+9 when it was
+          // there before).
+          final arrives = scenario.endsWith('arrives');
+          final owner = nostr.Keys.generate();
+          final agent = nostr.Keys.generate();
+          app.relay.seed([agentProfile(app, agent, 'Scout', owner: owner)]);
+          await open();
+          final base = tick();
+          clock += 60;
+          final direct = app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: 'mention from a person',
+            createdAt: base,
+            author: avery,
+            tags: [
+              ['h', _elsewhere],
+              ['p', app.relay.pubkey],
+            ],
+          );
+          final agentMention = app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: '@eng from the agent',
+            createdAt: base + 10,
+            author: agent,
+            tags: [
+              ['h', _elsewhere],
+              ['g', _eng],
+            ],
+          );
+          app.relay.deliver(direct);
+          await app.settle(const Duration(seconds: 1));
+          if (!arrives) {
+            app.relay.deliver(agentMention);
+            await app.settle(const Duration(seconds: 1));
+          }
+          await app.settle();
+          await chooseFilter('People');
+          await tester.longPress(
+            find
+                .ancestor(
+                  of: find.byKey(ValueKey('inbox-row-${direct.id}')),
+                  matching: find.byWidgetPredicate(
+                    (widget) => widget is InboxReadSwipe && !widget.isRead,
+                  ),
+                )
+                .first,
+          );
+          await app.settle(const Duration(milliseconds: 500));
+          if (arrives) {
+            app.relay.deliver(agentMention);
+            await app.settle(const Duration(seconds: 1));
+          }
+          await tester.tap(find.text('Mark as read'));
+          await app.settle(const Duration(seconds: 1));
+          expect(
+            container().read(readStateProvider).effectiveTimestamp(_elsewhere),
+            base,
+          );
+          expect(readAt(agentMention, _elsewhere), isFalse);
+          {
+            final late = app.relay.sign(
+              kind: EventKind.streamMessage,
+              content: 'late mention',
+              createdAt: base + 5,
+              author: avery,
+              tags: [
+                ['h', _elsewhere],
+                ['p', app.relay.pubkey],
+              ],
+            );
+            app.relay.deliver(late);
+            await app.settle(const Duration(seconds: 1));
+            expect(readAt(late, _elsewhere), isFalse);
+          }
+        case 'mention drops out':
+          // Mentions filter, a channel the phone is not in: direct mentions
+          // A (t) and B (t+10), each its own row. While Mark as read is open
+          // on B, fifty newer mentions push A out of Activity's newest 50:
+          // the mark still stops short of it, as on main.
+          final a = app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: 'mention A',
+            createdAt: tick(),
+            author: avery,
+            tags: [
+              ['h', _elsewhere],
+              ['p', app.relay.pubkey],
+            ],
+          );
+          clock += 9;
+          final b = app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: 'mention B',
+            createdAt: tick(),
+            author: avery,
+            tags: [
+              ['h', _elsewhere],
+              ['p', app.relay.pubkey],
+            ],
+          );
+          await open();
+          // Read, not heard live: Activity's own read holds them.
+          app.relay.seed([a, b]);
+          await container().read(activityProvider.notifier).refresh();
+          await app.settle(const Duration(seconds: 1));
+          await chooseFilter('Mentions');
+          await tester.longPress(
+            find
+                .ancestor(
+                  of: find.byKey(ValueKey('inbox-row-${b.id}')),
+                  matching: find.byWidgetPredicate(
+                    (widget) => widget is InboxReadSwipe && !widget.isRead,
+                  ),
+                )
+                .first,
+          );
+          await app.settle(const Duration(milliseconds: 500));
+          app.relay.seed([
+            for (var i = 0; i < 50; i++)
+              app.relay.sign(
+                kind: EventKind.streamMessage,
+                content: 'newer $i',
+                createdAt: tick(),
+                author: avery,
+                tags: [
+                  ['h', _general],
+                  ['p', app.relay.pubkey],
+                ],
+              ),
+          ]);
+          await container().read(activityProvider.notifier).refresh();
+          await app.settle(const Duration(seconds: 1));
+          expect(
+            container()
+                .read(inboxItemsProvider)
+                .expand((row) => row.groupItems)
+                .map((e) => e.id),
+            isNot(contains(a.id)),
+          );
+          await tester.tap(find.text('Mark as read'));
+          await app.settle(const Duration(seconds: 1));
+          expect(readAt(a, _elsewhere), isFalse);
+          expect(readAt(b, _elsewhere), isTrue);
         case 'filtered marker':
           // Mentions filter, a channel the phone is not in: direct mentions
           // A (t), and B (t+10); a group mention at t+5 that the group read
@@ -560,17 +915,7 @@ void main() {
             ..deliver(group)
             ..deliver(b);
           await app.settle(const Duration(seconds: 1));
-          await tester.tap(find.byTooltip('Inbox options'));
-          await app.settle(const Duration(milliseconds: 500));
-          await tester.tap(find.text('Activity filters'));
-          await app.settle(const Duration(milliseconds: 500));
-          await tester.tap(
-            find.byKey(const ValueKey('activity-choice-Mentions')),
-          );
-          await app.settle(const Duration(milliseconds: 300));
-          final apply = find.byTooltip('Apply filters');
-          if (apply.evaluate().isNotEmpty) await tester.tap(apply);
-          await app.settle(const Duration(milliseconds: 500));
+          await chooseFilter('Mentions');
           await tester.longPress(
             find
                 .ancestor(

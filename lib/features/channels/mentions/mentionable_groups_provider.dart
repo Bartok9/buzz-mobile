@@ -159,6 +159,14 @@ final _discoveryProvider = NotifierProvider<_DiscoveryNotifier, bool>(
   _DiscoveryNotifier.new,
 );
 
+/// Whether the last full read of the community's groups failed, and none has
+/// answered since: apart from the groups' state, which a send's lookup of a
+/// few groups replaces with what it read, so that it cannot hide that the
+/// list is incomplete.
+final _directoryFailedProvider = NotifierProvider<_DiscoveryNotifier, bool>(
+  _DiscoveryNotifier.new,
+);
+
 final _groupsMemoProvider = Provider<_GroupsMemo>((ref) {
   ref.watch(relayConfigProvider);
   return _GroupsMemo();
@@ -190,19 +198,26 @@ class CommunityGroupsNotifier
     });
     // The relay labels a mentionable group's metadata `["t", "mentionable"]`,
     // so one read lists them all, named-only groups included.
-    final events = await ref
-        .read(relaySessionProvider.notifier)
-        .fetchHistory(
-          NostrFilter(
-            kinds: const [39000],
-            authors: [author],
-            tags: const {
-              '#t': ['mentionable'],
-            },
-            limit: maxMentionableGroups,
-          ),
-        );
+    final List<NostrEvent> events;
+    try {
+      events = await ref
+          .read(relaySessionProvider.notifier)
+          .fetchHistory(
+            NostrFilter(
+              kinds: const [39000],
+              authors: [author],
+              tags: const {
+                '#t': ['mentionable'],
+              },
+              limit: maxMentionableGroups,
+            ),
+          );
+    } catch (_) {
+      if (!disposed) ref.read(_directoryFailedProvider.notifier).mark(true);
+      rethrow;
+    }
     if (disposed) return memo.groups ?? const {};
+    ref.read(_directoryFailedProvider.notifier).mark(false);
     // A read that filled the cap may have left groups out: only one that fell
     // short has them all.
     ref
@@ -354,7 +369,11 @@ final mentionableGroupsProvider =
 /// it is retried too: the picker says so and offers [retryMentionableGroups]
 /// rather than showing the groups it has, or none, as all there are.
 final mentionableGroupsFailedProvider = Provider<bool>(
-  (ref) => ref.watch(_communityGroupsProvider).hasError,
+  // A relay that offers no groups has no list to have failed.
+  (ref) =>
+      ref.watch(mentionableGroupsEnabledProvider) &&
+      (ref.watch(_communityGroupsProvider).hasError ||
+          ref.watch(_directoryFailedProvider)),
 );
 
 /// Reads the community's mentionable groups again, after a failed read.

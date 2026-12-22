@@ -141,38 +141,41 @@ List<CatchUpEntry>? _restoreHomeCards(Ref ref, _HomeSnapshot snapshot) {
   return restored.isEmpty ? null : (restored..sort(_compareHomeCards));
 }
 
-/// The saved group cards the live feed lacks: no card, message, thread or
-/// marked event of theirs is in a live card.
-final _homeExtraGroupCardsProvider = Provider<List<CatchUpEntry>>((ref) {
-  final saved = ref.watch(_homeSavedGroupCardsProvider);
-  if (saved.isEmpty) return const [];
-  final live = ref.watch(catchUpFeedProvider);
-  String? thread(CatchUpEntry e) =>
-      e.threadId == null ? null : '${e.channel.id}/${e.threadId}';
-  final shown = {
-    for (final e in live) ...[e.id, e.messageId, ...e.marks.keys, ?thread(e)],
-  };
-  return [
-    for (final card in saved)
-      if (!shown.contains(card.id) &&
-          !shown.contains(card.messageId) &&
-          !shown.contains(thread(card)) &&
-          !card.marks.keys.any(shown.contains))
-        card,
-  ];
-});
-
-/// How many saved group cards show beside the live ones (see
-/// [_homeExtraGroupCardsProvider]), for Home's count.
-final homeSavedGroupCardCountProvider = Provider<int>(
-  (ref) => ref.watch(_homeExtraGroupCardsProvider).length,
-);
-
 final homeVisibleFeedProvider = Provider<List<CatchUpEntry>>((ref) {
   final cached = ref.watch(homeCachedFeedProvider);
   if (cached != null) return cached;
   final live = ref.watch(catchUpFeedProvider);
-  final extra = ref.watch(_homeExtraGroupCardsProvider);
+  final saved = ref.watch(_homeSavedGroupCardsProvider);
+  if (saved.isEmpty) return live;
+  // A saved card goes once live cards hold every message of it. Until then
+  // it has an id of its own, apart from any live card's.
+  final shown = {
+    for (final e in live) ...[e.messageId, ...e.marks.keys],
+  };
+  final extra = [
+    for (final card in saved)
+      if (!{card.messageId, ...card.marks.keys}.every(shown.contains))
+        (
+          id: 'saved:${card.id}',
+          channel: card.channel,
+          messageId: card.messageId,
+          messageKind: card.messageKind,
+          threadId: card.threadId,
+          replyHeadId: card.replyHeadId,
+          replyRootId: card.replyRootId,
+          section: card.section,
+          source: card.source,
+          title: card.title,
+          channelMessages: card.channelMessages,
+          message: card.message,
+          tags: card.tags,
+          author: card.author,
+          kind: card.kind,
+          at: card.at,
+          marks: card.marks,
+          mentionIds: card.mentionIds,
+        ),
+  ];
   return extra.isEmpty ? live : ([...live, ...extra]..sort(_compareHomeCards));
 });
 
