@@ -102,7 +102,9 @@ final _homeSavedGroupCardsProvider = Provider<List<CatchUpEntry>>((ref) {
     snapshot.groupsHandedOff = true;
     return const [];
   }
-  if (!ref.watch(catchUpFeedReadyProvider)) return const [];
+  // While the whole saved feed shows, these are in it. Once it has handed
+  // off, they stay through a failed read or a disconnect, until settled.
+  if (ref.watch(homeCachedFeedProvider) != null) return const [];
   return [
     for (final card in _restoreHomeCards(ref, snapshot) ?? const [])
       if (_mentionsGroup(card)) card,
@@ -139,19 +141,38 @@ List<CatchUpEntry>? _restoreHomeCards(Ref ref, _HomeSnapshot snapshot) {
   return restored.isEmpty ? null : (restored..sort(_compareHomeCards));
 }
 
+/// The saved group cards the live feed lacks: no card, message, thread or
+/// marked event of theirs is in a live card.
+final _homeExtraGroupCardsProvider = Provider<List<CatchUpEntry>>((ref) {
+  final saved = ref.watch(_homeSavedGroupCardsProvider);
+  if (saved.isEmpty) return const [];
+  final live = ref.watch(catchUpFeedProvider);
+  String? thread(CatchUpEntry e) =>
+      e.threadId == null ? null : '${e.channel.id}/${e.threadId}';
+  final shown = {
+    for (final e in live) ...[e.id, e.messageId, ...e.marks.keys, ?thread(e)],
+  };
+  return [
+    for (final card in saved)
+      if (!shown.contains(card.id) &&
+          !shown.contains(card.messageId) &&
+          !shown.contains(thread(card)) &&
+          !card.marks.keys.any(shown.contains))
+        card,
+  ];
+});
+
+/// How many saved group cards show beside the live ones (see
+/// [_homeExtraGroupCardsProvider]), for Home's count.
+final homeSavedGroupCardCountProvider = Provider<int>(
+  (ref) => ref.watch(_homeExtraGroupCardsProvider).length,
+);
+
 final homeVisibleFeedProvider = Provider<List<CatchUpEntry>>((ref) {
   final cached = ref.watch(homeCachedFeedProvider);
   if (cached != null) return cached;
   final live = ref.watch(catchUpFeedProvider);
-  final saved = ref.watch(_homeSavedGroupCardsProvider);
-  if (saved.isEmpty) return live;
-  final shown = {
-    for (final e in live) ...[e.id, e.messageId],
-  };
-  final extra = [
-    for (final card in saved)
-      if (!shown.contains(card.id) && !shown.contains(card.messageId)) card,
-  ];
+  final extra = ref.watch(_homeExtraGroupCardsProvider);
   return extra.isEmpty ? live : ([...live, ...extra]..sort(_compareHomeCards));
 });
 

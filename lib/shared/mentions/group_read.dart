@@ -312,10 +312,11 @@ class ReaderMentionRowsNotifier extends Notifier<ReaderMentionRows> {
     } catch (error) {
       debugPrint('[ReaderMentions] history read failed: $error');
       if (generation != _generation) return;
-      // One read queued behind a failed one decides: until it answers, the
-      // status stays as it was (pending on a first read). A second failure
-      // in a row is reported, however many reads are queued.
-      if (_readQueued && !_failureDeferred) {
+      // On a first load or reconnect (pending), one read queued behind a
+      // failed one decides: until it answers, it stays pending. A second
+      // failure in a row is reported, however many reads are queued, and a
+      // warm refresh's failure at once.
+      if (_readQueued && !_failureDeferred && !state.loaded) {
         _failureDeferred = true;
         return;
       }
@@ -348,6 +349,12 @@ class ReaderMentionRowsNotifier extends Notifier<ReaderMentionRows> {
       [for (final r in state.rows) r.id],
       [for (final r in next) r.id],
     );
+    // A first load or reconnect stays pending through a read queued
+    // behind it: until that answers, what it will find is unknown.
+    if (_readQueued && !state.loaded) {
+      state = (rows: same ? state.rows : next, loaded: false, failed: false);
+      return;
+    }
     if (!same || !state.loaded || state.failed) {
       state = (rows: same ? state.rows : next, loaded: true, failed: false);
     }

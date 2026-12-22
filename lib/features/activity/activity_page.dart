@@ -369,9 +369,15 @@ class ActivityPage extends HookConsumerWidget {
           (rootId == null ||
               (isThreadReply(e.tags) &&
                   threadReferenceOf(e.tags).rootId == rootId));
+      // The current inbox and marks, not the build's: a menu can outlive
+      // them, and the watermark must stop short of what arrived meanwhile.
+      final current = ref.read(
+        hasLoaded ? inboxItemsProvider : observedInboxItemsProvider,
+      );
+      final reads = ref.read(readStateProvider);
       final events = {
         for (final e in [
-          ...allItems.expand((i) => i.groupItems),
+          ...current.expand((i) => i.groupItems),
           ...shown.values,
         ])
           if (inContext(e)) e.id: e,
@@ -379,7 +385,7 @@ class ActivityPage extends HookConsumerWidget {
       int? cap;
       for (final e in events) {
         if (!shown.containsKey(e.id) &&
-            !isInboxEventRead(e, markerOf: markerOf)) {
+            !isInboxEventRead(e, markerOf: reads.effectiveTimestamp)) {
           cap = e.createdAt - 1;
           break;
         }

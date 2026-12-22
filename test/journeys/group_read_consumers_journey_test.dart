@@ -6,6 +6,7 @@ import 'package:buzz/app.dart';
 import 'package:buzz/features/activity/inbox_read_state.dart';
 import 'package:buzz/features/channels/channels_provider.dart';
 import 'package:buzz/features/channels/open_conversation.dart';
+import 'package:buzz/features/home/catch_up_feed.dart';
 import 'package:buzz/features/home/catch_up_page.dart';
 import 'package:buzz/shared/activity/feed_item.dart';
 import 'package:buzz/shared/home/home_feed_snapshot_storage.dart';
@@ -95,6 +96,12 @@ void main() {
     ('Activity', 'lost document'),
     ('Activity', 'queued read'),
     ('Activity', 'queued failures'),
+    ('Activity', 'queued first read'),
+    ('Activity', 'warm refresh failure'),
+    ('Home', 'saved card, failed read'),
+    ('Home', 'saved card, disconnect'),
+    ('Home', 'saved card, same thread'),
+    ('Activity', 'filtered marker'),
   ]) {
     testWidgets('group read: $view, $scenario', (tester) async {
       final avery = nostr.Keys.generate();
@@ -112,6 +119,8 @@ void main() {
         'no-channel row',
         'queued read',
         'queued failures',
+        'queued first read',
+        'filtered marker',
       };
       if (!heldDocument.contains(scenario)) document.complete();
       final app = await AppJourney.start(
@@ -378,7 +387,28 @@ void main() {
           third.complete();
           await app.settle();
           expectShows('settled');
-        case 'saved group card':
+        case 'saved group card' ||
+            'saved card, failed read' ||
+            'saved card, disconnect' ||
+            'saved card, same thread':
+          final threaded = scenario == 'saved card, same thread';
+          final root = app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: 'release thread',
+            createdAt: tick(),
+            author: avery,
+            tags: [
+              ['h', _general],
+            ],
+          );
+          List<List<String>> where() => [
+            ['h', _general],
+            if (threaded) ...[
+              ['e', root.id, '', 'root'],
+              ['e', root.id, '', 'reply'],
+            ],
+          ];
+          if (threaded) app.relay.deliver(root);
           app.relay.deliver(
             app.relay.sign(
               kind: EventKind.streamMessage,
@@ -386,7 +416,7 @@ void main() {
               createdAt: tick(),
               author: avery,
               tags: [
-                ['h', _general],
+                ...where(),
                 ['g', _eng],
               ],
             ),
@@ -394,15 +424,189 @@ void main() {
           await app.settle();
           expect(app.sees('ship it'), isTrue, reason: '${app.screen}');
           expect(saved.cards.values.expand((c) => c), isNotEmpty);
-          // Again, with the group read held: Home's own sources load first,
-          // and the saved group card stays beside their live cards.
+          // Again, with the group read held (or failing): Home's own sources
+          // load first, and the saved group card stays beside their live
+          // cards, counted, until the group read settles.
           await app.quit();
-          final held = app.relay.delayQuery(_marked);
+          final held = scenario == 'saved card, failed read'
+              ? null
+              : app.relay.delayQuery(_marked);
+          if (held == null) {
+            app.relay
+              ..failQuery(_marked)
+              ..refuseReq(_marked, 'restricted: not now');
+          }
           await app.launch();
-          expect(app.sees('ship it'), isTrue, reason: '${app.screen}');
-          held.complete();
+          switch (scenario) {
+            case 'saved card, failed read':
+              expect(
+                container().read(groupReadStatusProvider),
+                GroupReadStatus.failed,
+              );
+            case 'saved card, disconnect':
+              final auth = app.relay.holdAuth();
+              app.relay.drop();
+              await app.settle(const Duration(seconds: 1));
+              expect(app.sees('ship it'), isTrue, reason: '${app.screen}');
+              auth.complete();
+              held!.complete();
+              await app.settle();
+            case 'saved card, same thread':
+              // A direct reply in the same thread: its live card, and the
+              // saved one, are the same thread, shown once.
+              app.relay.deliver(
+                app.relay.sign(
+                  kind: EventKind.streamMessage,
+                  content: 'and you, please',
+                  createdAt: tick(),
+                  author: avery,
+                  tags: [
+                    ...where(),
+                    ['p', app.relay.pubkey],
+                  ],
+                ),
+              );
+              await app.settle();
+              expect(
+                container()
+                    .read(homeVisibleFeedProvider)
+                    .where((card) => card.threadId == root.id),
+                hasLength(1),
+              );
+              expect(container().read(catchUpCountProvider), 1);
+          }
+          if (!threaded) {
+            expect(app.sees('ship it'), isTrue, reason: '${app.screen}');
+            expect(container().read(catchUpCountProvider), 1);
+          }
+          if (held != null && scenario != 'saved card, disconnect') {
+            held.complete();
+            await app.settle();
+            expect(app.sees('ship it'), isTrue, reason: '${app.screen}');
+          }
+        case 'queued first read':
+          // A first read that succeeds with another queued behind it stays
+          // pending until that one answers.
+          final first = app.relay.delayQuery(_marked);
+          final second = app.relay.delayQuery(_marked);
+          await open();
+          document.complete();
+          await app.settle(const Duration(seconds: 1));
+          expectShows('loading');
+          await pullToRefresh(settle: false);
+          first.complete();
+          await app.settle(const Duration(seconds: 1));
+          expectShows('loading');
+          second.complete();
           await app.settle();
-          expect(app.sees('ship it'), isTrue, reason: '${app.screen}');
+          expectShows('settled');
+        case 'warm refresh failure':
+          // After a success, a refresh that fails is failed at once, though
+          // another is queued behind it.
+          await open();
+          expectShows('settled');
+          final first = Completer<void>();
+          app.relay.failQuery(_marked, after: first.future);
+          final second = app.relay.delayQuery(_marked);
+          await pullToRefresh(settle: false);
+          await app.settle(const Duration(milliseconds: 500));
+          await pullToRefresh(settle: false);
+          first.complete();
+          await app.settle(const Duration(seconds: 1));
+          expectShows('failed');
+          second.complete();
+          await app.settle();
+          expectShows('settled');
+        case 'filtered marker':
+          // Mentions filter, a channel the phone is not in: direct mentions
+          // A (t), and B (t+10); a group mention at t+5 that the group read
+          // finds while A's menu is open. Mark as read on A stops short of
+          // it.
+          final a = app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: 'mention A',
+            createdAt: tick(),
+            author: avery,
+            tags: [
+              ['h', _elsewhere],
+              ['p', app.relay.pubkey],
+            ],
+          );
+          clock += 4;
+          final group = app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: '@eng between',
+            createdAt: tick(),
+            author: avery,
+            tags: [
+              ['h', _elsewhere],
+              ['g', _eng],
+            ],
+          );
+          clock += 4;
+          final b = app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: 'mention B',
+            createdAt: tick(),
+            author: avery,
+            tags: [
+              ['h', _elsewhere],
+              ['p', app.relay.pubkey],
+            ],
+          );
+          await open();
+          app.relay
+            ..deliver(a)
+            ..deliver(group)
+            ..deliver(b);
+          await app.settle(const Duration(seconds: 1));
+          await tester.tap(find.byTooltip('Inbox options'));
+          await app.settle(const Duration(milliseconds: 500));
+          await tester.tap(find.text('Activity filters'));
+          await app.settle(const Duration(milliseconds: 500));
+          await tester.tap(
+            find.byKey(const ValueKey('activity-choice-Mentions')),
+          );
+          await app.settle(const Duration(milliseconds: 300));
+          final apply = find.byTooltip('Apply filters');
+          if (apply.evaluate().isNotEmpty) await tester.tap(apply);
+          await app.settle(const Duration(milliseconds: 500));
+          await tester.longPress(
+            find
+                .ancestor(
+                  of: find.byKey(ValueKey('inbox-row-${a.id}')),
+                  matching: find.byWidgetPredicate(
+                    (widget) => widget is InboxReadSwipe && !widget.isRead,
+                  ),
+                )
+                .first,
+          );
+          await app.settle(const Duration(milliseconds: 500));
+          document.complete();
+          await app.settle(const Duration(seconds: 1));
+          expect(
+            container().read(groupReadStatusProvider),
+            GroupReadStatus.settled,
+          );
+          await tester.tap(find.text('Mark as read'));
+          await app.settle(const Duration(seconds: 1));
+          bool read(NostrEvent e) => isInboxEventRead(
+            FeedItem(
+              id: e.id,
+              kind: e.kind,
+              pubkey: e.pubkey,
+              content: e.content,
+              createdAt: e.createdAt,
+              channelId: _elsewhere,
+              channelName: '',
+              tags: e.tags,
+              category: 'mention',
+            ),
+            markerOf: container().read(readStateProvider).effectiveTimestamp,
+          );
+          expect(read(a), isTrue);
+          expect(read(group), isFalse);
+          expect(read(b), isFalse);
         case 'no-channel row':
           await open();
           // A note that mentions the phone, in no channel, while the group
