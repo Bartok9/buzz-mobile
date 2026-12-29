@@ -218,10 +218,14 @@ class MessageContent extends HookConsumerWidget {
   final double mediaCarouselTrailingOverflow;
 
   /// Draws the names this message shows but its `p` tags don't address as
-  /// not notified. Only an original message's own body opts in: an edit's
-  /// tags, a status's emoji tags and a preview's tags don't say whom the
-  /// message notified.
+  /// not notified. Only a message's own body opts in: a status's emoji tags
+  /// and a preview's tags don't say whom the message notified.
   final bool marksUnnotified;
+
+  /// The original message's tags, which say whom it notified, when [tags]
+  /// come from an edit. An edit carries no recipients, so without these an
+  /// edited body marks no one.
+  final List<List<String>>? recipientTags;
 
   const MessageContent({
     super.key,
@@ -252,6 +256,7 @@ class MessageContent extends HookConsumerWidget {
     this.mediaCarouselLeadingOverflow = 0,
     this.mediaCarouselTrailingOverflow = 0,
     this.marksUnnotified = false,
+    this.recipientTags,
   });
 
   @override
@@ -385,18 +390,30 @@ class MessageContent extends HookConsumerWidget {
       ref.watch(customEmojiListProvider),
     );
     // The keys this message notified, so the names it didn't notify draw as
-    // such. An edit's tags don't carry the original recipients, untagged
-    // text isn't a message's, a thread reply's channel copy names everyone
-    // as a reference, and a forward quotes the original without its
-    // recipients, so none of them can say.
-    final notified =
-        marksUnnotified &&
-            !edited &&
-            tags.isNotEmpty &&
-            !isThreadChannelCopy(tags) &&
-            !isForwardedMessage(tags)
+    // such. An edit carries no recipients, so an edited body asks the
+    // original's tags and marks no one without them. Untagged text isn't a
+    // message's, a thread reply's channel copy names everyone as a
+    // reference, and a forward quotes the original without its recipients,
+    // so none of them can say.
+    final recipients = recipientTags ?? (edited ? null : tags);
+    // Edits retain the original event's tag list across row rebuilds.
+    // For the effective tags use the fresh result from profile loading.
+    final addressed = identical(recipients, tags)
         ? loadedMentions.addressed
         : null;
+    final (notified, recipientKey) = useMemoized(() {
+      if (!marksUnnotified ||
+          recipients == null ||
+          recipients.isEmpty ||
+          isThreadChannelCopy(recipients) ||
+          isForwardedMessage(recipients)) {
+        return (null, null);
+      }
+      final keys = Set<String>.unmodifiable(
+        addressed ?? addressedKeys(recipients),
+      );
+      return (keys, (keys.toList()..sort()).join('\u0001'));
+    }, [marksUnnotified, recipients, addressed]);
     final mentionPresentationKey = [
       for (final entry
           in (resolvedMentionNames.entries.toList()
@@ -404,7 +421,6 @@ class MessageContent extends HookConsumerWidget {
         '${entry.key}\u0000${entry.value}',
       ...(resolvedAgentMentionPubkeys.toList()..sort()),
       ...(signedMentionPubkeys.toList()..sort()),
-      if (notified != null) ...['notified', ...(notified.toList()..sort())],
     ].join('\u0001');
 
     // Decided here rather than by the caller: this is where the event's own
@@ -457,7 +473,7 @@ class MessageContent extends HookConsumerWidget {
         }
         return segment;
       });
-    }, [markdownContent, mentionPresentationKey, mentionLabels]);
+    }, [markdownContent, mentionPresentationKey, recipientKey, mentionLabels]);
 
     final inlinePatterns = _useMessageInlinePatterns(
       ownBubble: _onOutgoingBubble,
@@ -490,11 +506,12 @@ class MessageContent extends HookConsumerWidget {
     );
 
     Widget renderMarkdown(String text) => KeyedSubtree(
-      key: channelSnapshot != null
-          ? ValueKey((text, mentionPresentationKey, channelSnapshot))
-          : ValueKey(
-              '$text\u0000$mentionPresentationKey\u0000$channelPresentationKey',
-            ),
+      key: ValueKey((
+        text,
+        mentionPresentationKey,
+        recipientKey,
+        channelSnapshot ?? channelPresentationKey,
+      )),
       child: _LinkPressHighlight(
         pressed: pressedLink,
         child: GptMarkdown(
