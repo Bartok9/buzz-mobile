@@ -36,6 +36,39 @@ String _friendlyErrorMessage(Object error) {
       'and try again.';
 }
 
+/// User-facing text for a legacy pairing connect or auth failure.
+///
+/// Relay rejections keep the relay's own reason. Transport and internal
+/// failures use the same wording as NIP-AB pairing, without Dart exception
+/// wrappers.
+String _legacyConnectionErrorMessage(Object error) {
+  if (error is RelayAuthRejectedException) {
+    return 'Connection failed. The relay rejected this identity: '
+        '${error.message}';
+  }
+  if (error is RelayAuthErrorException) {
+    return 'Connection failed. The relay could not complete authentication.';
+  }
+  if (error is StateError) {
+    return 'Connection failed. ${error.message}';
+  }
+  final friendly = _friendlyErrorMessage(error);
+  if (friendly !=
+      'Connection failed. Please check your internet connection '
+          'and try again.') {
+    return friendly;
+  }
+  final text = error.toString();
+  const prefix = 'Exception: ';
+  final reason = text.startsWith(prefix) ? text.substring(prefix.length) : '';
+  if (reason.isEmpty) {
+    return 'Connection failed. Make sure your device can reach the '
+        'relay server.';
+  }
+  return 'Connection failed. Make sure your device can reach the '
+      'relay server. ($reason)';
+}
+
 void _validateRelayUrl(String url) {
   final uri = Uri.parse(url);
 

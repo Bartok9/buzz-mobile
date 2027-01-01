@@ -74,7 +74,6 @@ void main() {
     );
 
     test(
-
       'legacy pairing surfaces the relay failure reason instead of saving',
       () async {
         final socket = _FailingValidationSocket(
@@ -116,6 +115,10 @@ void main() {
         expect(
           container.read(pairingProvider).errorMessage,
           contains('not a relay member'),
+        );
+        expect(
+          container.read(pairingProvider).errorMessage,
+          isNot(contains('Exception:')),
         );
         expect(socket.disposed, isTrue);
       },

@@ -939,9 +939,7 @@ class PairingNotifier extends Notifier<PairingState> {
       if (generation != _pairingGeneration) return;
       state = PairingState(
         status: PairingStatus.error,
-        errorMessage:
-            'Connection failed. Make sure your device can reach the '
-            'relay server. ($e)',
+        errorMessage: _legacyConnectionErrorMessage(e),
       );
     }
   }
