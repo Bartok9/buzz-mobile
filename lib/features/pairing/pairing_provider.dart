@@ -56,6 +56,7 @@ class PairingNotifier extends Notifier<PairingState> {
   final PairingCredentialValidator? _credentialValidator;
   final RelaySocketFactory _validationSocketFactory;
   final bool Function(Uri relay) _organizationRelay;
+  final Duration _validationConnectTimeout;
   RelaySocket? _validationSocket;
   PairingSocket? _socket;
   Timer? _sessionTimeout;
@@ -71,10 +72,12 @@ class PairingNotifier extends Notifier<PairingState> {
     RelaySocketFactory validationSocketFactory = RelaySocket.new,
     bool Function(Uri relay) organizationRelay =
         OrganizationEnvironment.protects,
+    Duration validationConnectTimeout = const Duration(seconds: 8),
   }) : _socketFactory = socketFactory ?? _createPairingSocket,
        _credentialValidator = credentialValidator,
        _validationSocketFactory = validationSocketFactory,
-       _organizationRelay = organizationRelay;
+       _organizationRelay = organizationRelay,
+       _validationConnectTimeout = validationConnectTimeout;
 
   static PairingSocket _createPairingSocket({
     required String wsUrl,
@@ -939,9 +942,7 @@ class PairingNotifier extends Notifier<PairingState> {
       if (generation != _pairingGeneration) return;
       state = PairingState(
         status: PairingStatus.error,
-        errorMessage:
-            'Connection failed. Make sure your device can reach the '
-            'relay server.',
+        errorMessage: _legacyConnectionErrorMessage(e),
       );
     }
   }
@@ -968,16 +969,34 @@ class PairingNotifier extends Notifier<PairingState> {
     final scheme = uri.scheme == 'https' ? 'wss' : 'ws';
     final wsUrl = uri.replace(scheme: scheme).toString();
 
+    // connect() reports handshake and auth failures via onDisconnected and
+    // then returns. Pairing must not store credentials when that happens,
+    // and must surface the relay's reason rather than a generic failure (#8043).
+    Object? failure;
     final socket = _validationSocketFactory(
       wsUrl: wsUrl,
       nsec: nsec,
       onMessage: (_) {},
       onConnected: () {},
-      onDisconnected: (_) {},
+      onDisconnected: (error) {
+        failure ??= error ?? Exception('Could not connect to relay');
+      },
     );
     _validationSocket = socket;
     try {
-      await socket.connect().timeout(const Duration(seconds: 8));
+      try {
+        await socket.connect().timeout(_validationConnectTimeout);
+      } catch (_) {
+        // connect() can report the relay failure, then wait on disconnect()
+        // long enough for this timeout to fire. Keep the recorded reason.
+        if (failure != null) {
+          throw failure!;
+        }
+        rethrow;
+      }
+      if (failure != null) {
+        throw failure!;
+      }
       if (socket.state != SocketState.connected) {
         throw StateError('Relay did not authenticate the paired identity');
       }
