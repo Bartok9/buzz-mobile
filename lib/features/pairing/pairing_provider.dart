@@ -56,6 +56,7 @@ class PairingNotifier extends Notifier<PairingState> {
   final PairingCredentialValidator? _credentialValidator;
   final RelaySocketFactory _validationSocketFactory;
   final bool Function(Uri relay) _organizationRelay;
+  final Duration _validationConnectTimeout;
   RelaySocket? _validationSocket;
   PairingSocket? _socket;
   Timer? _sessionTimeout;
@@ -71,10 +72,12 @@ class PairingNotifier extends Notifier<PairingState> {
     RelaySocketFactory validationSocketFactory = RelaySocket.new,
     bool Function(Uri relay) organizationRelay =
         OrganizationEnvironment.protects,
+    Duration validationConnectTimeout = const Duration(seconds: 8),
   }) : _socketFactory = socketFactory ?? _createPairingSocket,
        _credentialValidator = credentialValidator,
        _validationSocketFactory = validationSocketFactory,
-       _organizationRelay = organizationRelay;
+       _organizationRelay = organizationRelay,
+       _validationConnectTimeout = validationConnectTimeout;
 
   static PairingSocket _createPairingSocket({
     required String wsUrl,
@@ -981,7 +984,16 @@ class PairingNotifier extends Notifier<PairingState> {
     );
     _validationSocket = socket;
     try {
-      await socket.connect().timeout(const Duration(seconds: 8));
+      try {
+        await socket.connect().timeout(_validationConnectTimeout);
+      } catch (_) {
+        // connect() can report the relay failure, then wait on disconnect()
+        // long enough for this timeout to fire. Keep the recorded reason.
+        if (failure != null) {
+          throw failure!;
+        }
+        rethrow;
+      }
       if (failure != null) {
         throw failure!;
       }

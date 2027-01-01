@@ -121,6 +121,49 @@ void main() {
           isNot(contains('Exception:')),
         );
         expect(socket.disposed, isTrue);
+
+        final hanging = _FailingValidationSocket(
+          Exception('restricted: not a relay member'),
+          hangAfterFailure: true,
+        );
+        final hangingNotifier = PairingNotifier(
+          validationConnectTimeout: const Duration(milliseconds: 200),
+          validationSocketFactory:
+              ({
+                required wsUrl,
+                required nsec,
+                required onMessage,
+                required onConnected,
+                required onDisconnected,
+              }) {
+                hanging.onDisconnected = onDisconnected;
+                return hanging;
+              },
+        );
+        final hangingContainer = ProviderContainer(
+          overrides: [
+            pairingProvider.overrideWith(() => hangingNotifier),
+            authProvider.overrideWith(() => auth),
+          ],
+        );
+        addTearDown(hangingContainer.dispose);
+
+        await hangingContainer.read(pairingProvider.notifier).pair(input);
+
+        expect(auth.lastCommunity, isNull);
+        expect(
+          hangingContainer.read(pairingProvider).status,
+          PairingStatus.error,
+        );
+        expect(
+          hangingContainer.read(pairingProvider).errorMessage,
+          contains('not a relay member'),
+        );
+        expect(
+          hangingContainer.read(pairingProvider).errorMessage,
+          isNot(contains('timed out')),
+        );
+        expect(hanging.disposed, isTrue);
       },
     );
 
@@ -1635,7 +1678,7 @@ class _ValidationOutcomeSocket extends RelaySocket {
 }
 
 class _FailingValidationSocket extends RelaySocket {
-  _FailingValidationSocket(this.error)
+  _FailingValidationSocket(this.error, {this.hangAfterFailure = false})
     : super(
         wsUrl: 'wss://relay.example',
         nsec: null,
@@ -1645,6 +1688,7 @@ class _FailingValidationSocket extends RelaySocket {
       );
 
   final Object error;
+  final bool hangAfterFailure;
   void Function(Object? error)? onDisconnected;
   bool disposed = false;
 
@@ -1652,6 +1696,10 @@ class _FailingValidationSocket extends RelaySocket {
   Future<void> connect() async {
     // Match RelaySocket: report the failure, then return instead of throwing.
     onDisconnected?.call(error);
+    if (hangAfterFailure) {
+      // Auth failure can call onDisconnected, then wait on disconnect().
+      await Completer<void>().future;
+    }
   }
 
   @override
